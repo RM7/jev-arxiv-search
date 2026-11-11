@@ -27,10 +27,9 @@ async def rerank_papers(
             return [(p, 0.0) for p in chunk]
 
         chunk_results: list[tuple[dict[str, Any], float]] = []
-        for paper in chunk:
-            aid = paper["arxiv_id"]
-            relevant_key = f"relevant_{aid}"
-            evidence_key = f"evidence_{aid}"
+        for i, paper in enumerate(chunk):
+            relevant_key = f"relevant_{i}"
+            evidence_key = f"evidence_{i}"
 
             relevant_ans = answers.get(relevant_key, {})
             evidence_ans = answers.get(evidence_key, {})

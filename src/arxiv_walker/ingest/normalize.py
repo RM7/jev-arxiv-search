@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
 
@@ -18,12 +19,40 @@ def split_categories(s: str | None) -> list[str]:
     return s.split()
 
 
-def parse_created(s: str) -> str:
+def parse_created(s: str) -> datetime | None:
+    """Parse an arXiv version date into a naive UTC datetime."""
     try:
         dt = parsedate_to_datetime(s)
-        return dt.isoformat()
     except Exception:
+        return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(UTC).replace(tzinfo=None)
+    return dt
+
+
+def normalize_doi(doi: str | None) -> str:
+    if not doi:
         return ""
+    doi = doi.strip().lower()
+    doi = re.sub(r"^(https?://)?(dx\.)?doi\.org/", "", doi)
+    doi = re.sub(r"^doi:\s*", "", doi)
+    # arXiv's doi field sometimes lists several DOIs; keep the first.
+    return doi.split()[0] if doi else ""
+
+
+def normalize_arxiv_id(arxiv_id: str | None) -> str:
+    if not arxiv_id:
+        return ""
+    arxiv_id = arxiv_id.strip().lower()
+    arxiv_id = re.sub(r"^arxiv:", "", arxiv_id)
+    return re.sub(r"v\d+$", "", arxiv_id)
+
+
+def title_key(title: str | None) -> str:
+    """Lowercase alphanumerics only, used for fuzzy-free duplicate matching."""
+    if not title:
+        return ""
+    return re.sub(r"[^a-z0-9]", "", title.lower())
 
 
 def normalize_record(raw: dict[str, Any]) -> dict[str, Any] | None:
@@ -37,7 +66,7 @@ def normalize_record(raw: dict[str, Any]) -> dict[str, Any] | None:
     primary_category = categories[0] if categories else ""
 
     versions: list[dict[str, str]] = raw.get("versions") or []
-    submitted_at = parse_created(versions[0]["created"]) if versions else ""
+    submitted_at = parse_created(versions[0]["created"]) if versions else None
     updated_at = raw.get("update_date", "")
 
     authors_parsed = raw.get("authors_parsed")
@@ -49,14 +78,20 @@ def normalize_record(raw: dict[str, Any]) -> dict[str, Any] | None:
     versions_json = json.dumps(versions, ensure_ascii=False)
 
     return {
+        "paper_id": f"arxiv:{arxiv_id}",
+        "source": "arxiv",
         "arxiv_id": arxiv_id,
+        "pmid": "",
+        "pmcid": "",
+        "doi": normalize_doi(raw.get("doi")),
         "title": title,
         "abstract": abstract,
+        "has_abstract": True,
+        "is_preprint": True,
         "primary_category": primary_category,
         "categories": categories,
         "submitted_at": submitted_at,
         "updated_at": updated_at,
-        "doi": raw.get("doi") or "",
         "journal_ref": raw.get("journal-ref") or "",
         "comments": raw.get("comments") or "",
         "license": raw.get("license") or "",

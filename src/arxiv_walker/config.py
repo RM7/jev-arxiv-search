@@ -42,14 +42,36 @@ class Settings(BaseSettings):
     model_config = {"env_prefix": "ARXIV_WALKER_", "env_nested_delimiter": "__"}
 
     data_dir: str = "data"
+    searches_file: str = "config/searches.yaml"
     decision: DecisionConfig = Field(default_factory=DecisionConfig)
     search: SearchConfig = Field(default_factory=SearchConfig)
     ingest: IngestConfig = Field(default_factory=IngestConfig)
 
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: Any,
+        init_settings: Any,
+        env_settings: Any,
+        dotenv_settings: Any,
+        file_secret_settings: Any,
+    ) -> tuple[Any, ...]:
+        # ARXIV_WALKER_* env vars override values from config/default.yaml.
+        return env_settings, init_settings, dotenv_settings, file_secret_settings
+
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+
+
+def project_path(path: str) -> str:
+    """Resolve a config path relative to the project root."""
+    p = Path(path).expanduser()
+    return str(p if p.is_absolute() else PROJECT_ROOT / p)
+
 
 def load_settings(path: str | None = None) -> Settings:
     if path is None:
-        path = str(Path(__file__).resolve().parent.parent.parent / "config" / "default.yaml")
+        path = str(PROJECT_ROOT / "config" / "default.yaml")
     with open(path) as f:
         raw: dict[str, Any] = yaml.safe_load(f)
     return Settings(**raw)

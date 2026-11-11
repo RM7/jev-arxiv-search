@@ -6,11 +6,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 import tqdm
 
 from arxiv_walker.ingest.normalize import normalize_record
+from arxiv_walker.store.schema import connect, create_indexes, create_schema, db_path_for
+
+ARXIV_COLLECTION = "arxiv"
 
 
 @dataclass
@@ -18,18 +22,25 @@ class IngestReport:
     papers_written: int = 0
     categories_written: int = 0
     skipped: int = 0
+    duplicates_dropped: int = 0
     parquet_path: str = ""
     db_path: str = ""
 
 
 PAPERS_SCHEMA = pa.schema([
+    pa.field("paper_id", pa.string()),
+    pa.field("source", pa.string()),
     pa.field("arxiv_id", pa.string()),
+    pa.field("pmid", pa.string()),
+    pa.field("pmcid", pa.string()),
+    pa.field("doi", pa.string()),
     pa.field("title", pa.string()),
     pa.field("abstract", pa.string()),
+    pa.field("has_abstract", pa.bool_()),
+    pa.field("is_preprint", pa.bool_()),
     pa.field("primary_category", pa.string()),
-    pa.field("submitted_at", pa.string()),
+    pa.field("submitted_at", pa.timestamp("us")),
     pa.field("updated_at", pa.string()),
-    pa.field("doi", pa.string()),
     pa.field("journal_ref", pa.string()),
     pa.field("comments", pa.string()),
     pa.field("license", pa.string()),
@@ -38,7 +49,7 @@ PAPERS_SCHEMA = pa.schema([
 ])
 
 PAPER_CATEGORIES_SCHEMA = pa.schema([
-    pa.field("arxiv_id", pa.string()),
+    pa.field("paper_id", pa.string()),
     pa.field("category", pa.string()),
 ])
 
@@ -74,14 +85,15 @@ def ingest_snapshot(
 ) -> IngestReport:
     data_root = Path(data_dir)
     parquet_dir = data_root / "parquet"
-    index_dir = data_root / "indexes"
     parquet_dir.mkdir(parents=True, exist_ok=True)
-    index_dir.mkdir(parents=True, exist_ok=True)
 
     papers_path = str(parquet_dir / "papers.parquet")
     categories_path = str(parquet_dir / "paper_categories.parquet")
-    db_path = str(data_root / "arxiv.duckdb")
+    db_path = db_path_for(data_dir)
 
+    # Open the input before creating the writers, so an unreadable input
+    # never truncates the Parquet files of a previous ingest.
+    f = open(jsonl_path)
     total = count_lines(jsonl_path) if progress else 0
 
     report = IngestReport(parquet_path=papers_path, db_path=db_path)
@@ -93,7 +105,7 @@ def ingest_snapshot(
     categories_writer = pq.ParquetWriter(categories_path, PAPER_CATEGORIES_SCHEMA)
 
     try:
-        with open(jsonl_path) as f:
+        with f:
             iterator = f
             if progress:
                 iterator = tqdm.tqdm(f, total=total, unit="lines", desc="Ingesting")
@@ -115,7 +127,7 @@ def ingest_snapshot(
 
                 papers_batch.append(record)
                 for cat in record["categories"]:
-                    categories_batch.append({"arxiv_id": record["arxiv_id"], "category": cat})
+                    categories_batch.append({"paper_id": record["paper_id"], "category": cat})
 
                 if len(papers_batch) >= batch_size:
                     _write_batch(papers_writer, categories_writer, papers_batch, categories_batch)
@@ -132,41 +144,76 @@ def ingest_snapshot(
         papers_writer.close()
         categories_writer.close()
 
-    _build_duckdb(db_path, parquet_dir)
+    report.duplicates_dropped = _load_into_duckdb(db_path, papers_path, categories_path)
     return report
 
 
-def _build_duckdb(db_path: str, parquet_dir: Path) -> None:
-    import duckdb
+def add_arxiv_identifiers(con: duckdb.DuckDBPyConnection) -> None:
+    """Identifiers of all arXiv papers, for duplicate detection (see ingest/dedup.py)."""
+    con.execute("""
+        INSERT INTO paper_identifiers
+        SELECT paper_id, 'arxiv', lower(arxiv_id) FROM papers WHERE source = 'arxiv'
+        UNION ALL
+        SELECT paper_id, 'doi', doi FROM papers WHERE source = 'arxiv' AND coalesce(doi, '') <> ''
+        UNION ALL
+        SELECT paper_id, 'title_key', regexp_replace(lower(title), '[^a-z0-9]', '', 'g')
+        FROM papers WHERE source = 'arxiv'
+    """)
 
-    papers_parquet = str(parquet_dir / "papers.parquet")
-    categories_parquet = str(parquet_dir / "paper_categories.parquet")
 
-    con = duckdb.connect(db_path)
+def _load_into_duckdb(db_path: str, papers_parquet: str, categories_parquet: str) -> int:
+    """Replace the arXiv collection in the database; other collections are kept.
+
+    Returns the number of duplicate arXiv ids dropped (the Kaggle snapshot
+    contains a few ids more than once; the most recently updated row wins).
+    """
+    con = connect(db_path)
     try:
-        con.execute(f"""
-            CREATE OR REPLACE TABLE papers AS
-            SELECT * FROM read_parquet('{papers_parquet}')
-        """)
-        con.execute(f"""
-            CREATE OR REPLACE TABLE paper_categories AS
-            SELECT * FROM read_parquet('{categories_parquet}')
-        """)
-        con.execute("CREATE INDEX IF NOT EXISTS idx_papers_id ON papers(arxiv_id)")
-        con.execute("CREATE INDEX IF NOT EXISTS idx_pc_id ON paper_categories(arxiv_id)")
-        con.execute("CREATE INDEX IF NOT EXISTS idx_pc_cat ON paper_categories(category)")
+        create_schema(con)
+        con.execute("BEGIN")
+        con.execute("DELETE FROM collection_members WHERE collection_id = ?", [ARXIV_COLLECTION])
+        con.execute("DELETE FROM tree_nodes WHERE collection_id = ?", [ARXIV_COLLECTION])
+        con.execute("DELETE FROM collections WHERE collection_id = ?", [ARXIV_COLLECTION])
+        for table in ("paper_categories", "paper_identifiers", "papers"):
+            con.execute(
+                f"DELETE FROM {table} WHERE paper_id IN "
+                "(SELECT paper_id FROM papers WHERE source = 'arxiv')"
+            )
 
-        con.execute("""
-            CREATE OR REPLACE TABLE category_stats AS
-            SELECT
-                pc.category,
-                COUNT(*) AS paper_count,
-                MIN(p.submitted_at) AS min_date,
-                MAX(p.submitted_at) AS max_date,
-                '[]' AS top_terms_json
-            FROM paper_categories pc
-            JOIN papers p ON p.arxiv_id = pc.arxiv_id
-            GROUP BY pc.category
+        con.execute(f"""
+            INSERT INTO papers BY NAME
+            SELECT * FROM read_parquet('{papers_parquet}')
+            QUALIFY row_number() OVER (PARTITION BY paper_id ORDER BY updated_at DESC) = 1
         """)
+        con.execute(f"""
+            INSERT INTO paper_categories
+            SELECT DISTINCT paper_id, category FROM read_parquet('{categories_parquet}')
+        """)
+        add_arxiv_identifiers(con)
+        con.execute(
+            "INSERT INTO collection_members SELECT ?, paper_id FROM papers WHERE source = 'arxiv'",
+            [ARXIV_COLLECTION],
+        )
+        row = con.execute(
+            "SELECT COUNT(*) FROM collection_members WHERE collection_id = ?", [ARXIV_COLLECTION]
+        ).fetchone()
+        count = row[0] if row else 0
+        con.execute(
+            "INSERT INTO collections VALUES (?, 'arxiv', 'Kaggle arXiv snapshot', 'base', ?, "
+            "current_localtimestamp())",
+            [ARXIV_COLLECTION, count],
+        )
+        con.execute(
+            "INSERT INTO fetch_log VALUES (?, 'arxiv', 'Kaggle arXiv snapshot', "
+            "current_localtimestamp(), ?, ?, 0, 0)",
+            [ARXIV_COLLECTION, count, count],
+        )
+        con.execute("COMMIT")
+        create_indexes(con)
+
+        row = con.execute(
+            f"SELECT COUNT(*) FROM read_parquet('{papers_parquet}')"
+        ).fetchone()
+        return (row[0] if row else 0) - count
     finally:
         con.close()

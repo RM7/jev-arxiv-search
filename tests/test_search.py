@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from datetime import datetime
 
-import duckdb
 import pytest
+from conftest import make_arxiv_db
 
 from arxiv_walker.config import Settings
 from arxiv_walker.decision.mock import MockDecisionEngine
@@ -14,88 +14,44 @@ from arxiv_walker.search.priority import PriorityQueue, compute_priority
 from arxiv_walker.search.rerank import rerank_papers
 from arxiv_walker.search.walker import Walker
 
+PAPERS = [
+    ("2401.0001", "Transformers for Text Classification",
+     "We apply transformer architectures to text classification tasks.",
+     "cs.AI", datetime(2025, 1, 15)),
+    ("2401.0002", "Deep Reinforcement Learning for Robotics",
+     "A survey of deep RL methods for robotic control and manipulation.",
+     "cs.AI", datetime(2025, 2, 20)),
+    ("2401.0003", "Graph Neural Networks for Molecular Prediction",
+     "GNNs applied to molecular property prediction and drug discovery.",
+     "cs.AI", datetime(2025, 3, 10)),
+    ("2401.0004", "Expert Systems in Medical Diagnosis",
+     "Rule-based expert systems for medical diagnosis and decision support.",
+     "cs.AI", datetime(2010, 1, 1)),
+    ("2401.0005", "Genetic Algorithms for Combinatorial Optimization",
+     "Evolutionary approaches to hard combinatorial optimization problems.",
+     "cs.AI", datetime(2010, 6, 1)),
+    ("2401.0006", "Large Language Model Training at Scale",
+     "Techniques for training large language models efficiently.",
+     "cs.LG", datetime(2025, 4, 10)),
+    ("2401.0007", "Attention Mechanisms in Computer Vision",
+     "Attention-based architectures for visual recognition tasks.",
+     "cs.LG", datetime(2025, 5, 15)),
+    ("2401.0008", "Bayesian Deep Learning Methods",
+     "Bayesian approaches to uncertainty estimation in deep neural networks.",
+     "cs.LG", datetime(2025, 6, 20)),
+    ("2401.0009", "Neural Architecture Search with Reinforcement Learning",
+     "Using RL to automatically discover optimal neural network architectures.",
+     "cs.AI", datetime(2025, 7, 1)),
+    ("2401.0010", "Fuzzy Logic Control Systems",
+     "Fuzzy logic approaches to industrial control system design.",
+     "cs.AI", datetime(2010, 3, 15)),
+]
+
 
 @pytest.fixture
 def db_path(tmp_path: pytest.TempPathFactory) -> str:
-    path = str(tmp_path / "test_search.duckdb")
-    con = duckdb.connect(path)
-    try:
-        con.execute("""
-            CREATE TABLE papers (
-                arxiv_id VARCHAR,
-                title VARCHAR,
-                abstract VARCHAR,
-                primary_category VARCHAR,
-                submitted_at TIMESTAMP,
-                updated_at VARCHAR,
-                doi VARCHAR,
-                journal_ref VARCHAR,
-                comments VARCHAR,
-                license VARCHAR,
-                authors_json VARCHAR,
-                versions_json VARCHAR
-            )
-        """)
-        con.execute("""
-            CREATE TABLE paper_categories (
-                arxiv_id VARCHAR,
-                category VARCHAR
-            )
-        """)
-        papers = [
-            ("2401.0001", "Transformers for Text Classification",
-             "We apply transformer architectures to text classification tasks.",
-             "cs.AI", datetime(2025, 1, 15)),
-            ("2401.0002", "Deep Reinforcement Learning for Robotics",
-             "A survey of deep RL methods for robotic control and manipulation.",
-             "cs.AI", datetime(2025, 2, 20)),
-            ("2401.0003", "Graph Neural Networks for Molecular Prediction",
-             "GNNs applied to molecular property prediction and drug discovery.",
-             "cs.AI", datetime(2025, 3, 10)),
-            ("2401.0004", "Expert Systems in Medical Diagnosis",
-             "Rule-based expert systems for medical diagnosis and decision support.",
-             "cs.AI", datetime(2010, 1, 1)),
-            ("2401.0005", "Genetic Algorithms for Combinatorial Optimization",
-             "Evolutionary approaches to hard combinatorial optimization problems.",
-             "cs.AI", datetime(2010, 6, 1)),
-            ("2401.0006", "Large Language Model Training at Scale",
-             "Techniques for training large language models efficiently.",
-             "cs.LG", datetime(2025, 4, 10)),
-            ("2401.0007", "Attention Mechanisms in Computer Vision",
-             "Attention-based architectures for visual recognition tasks.",
-             "cs.LG", datetime(2025, 5, 15)),
-            ("2401.0008", "Bayesian Deep Learning Methods",
-             "Bayesian approaches to uncertainty estimation in deep neural networks.",
-             "cs.LG", datetime(2025, 6, 20)),
-            ("2401.0009", "Neural Architecture Search with Reinforcement Learning",
-             "Using RL to automatically discover optimal neural network architectures.",
-             "cs.AI", datetime(2025, 7, 1)),
-            ("2401.0010", "Fuzzy Logic Control Systems",
-             "Fuzzy logic approaches to industrial control system design.",
-             "cs.AI", datetime(2010, 3, 15)),
-        ]
-        for p in papers:
-            con.execute(
-                "INSERT INTO papers VALUES (?, ?, ?, ?, ?, '', '', '', '', '', '[]', '[]')",
-                p,
-            )
-        cat_assignments = [
-            ("2401.0001", "cs.AI"),
-            ("2401.0002", "cs.AI"),
-            ("2401.0003", "cs.AI"),
-            ("2401.0004", "cs.AI"),
-            ("2401.0005", "cs.AI"),
-            ("2401.0006", "cs.LG"),
-            ("2401.0007", "cs.LG"),
-            ("2401.0008", "cs.LG"),
-            ("2401.0009", "cs.AI"),
-            ("2401.0010", "cs.AI"),
-        ]
-        for aid, cat in cat_assignments:
-            con.execute("INSERT INTO paper_categories VALUES (?, ?)", [aid, cat])
-    finally:
-        con.close()
-    return path
+    categories = [(aid, cat) for aid, _t, _a, cat, _d in PAPERS]
+    return make_arxiv_db(str(tmp_path / "test_search.duckdb"), PAPERS, categories)
 
 
 @pytest.fixture
@@ -177,21 +133,25 @@ class TestExpansion:
 
     def test_build_rerank_questions(self) -> None:
         papers = [
-            {"arxiv_id": "2401.0001", "title": "Test Title", "abstract": "Test abstract."},
-            {"arxiv_id": "2401.0002", "title": "Another Title", "abstract": "Another abstract."},
+            {"paper_id": "arxiv:2401.0001", "title": "Test Title", "abstract": "Test abstract."},
+            {"paper_id": "arxiv:2401.0002", "title": "Another Title",
+             "abstract": "Another abstract."},
         ]
         questions = build_rerank_questions("machine learning", papers)
-        assert "relevant_2401.0001" in questions
-        assert "evidence_2401.0001" in questions
-        assert "relevant_2401.0002" in questions
-        assert "evidence_2401.0002" in questions
-        assert questions["relevant_2401.0001"]["type"] == "noul"
-        assert questions["evidence_2401.0001"]["type"] == "score"
-        assert "criteria" in questions["evidence_2401.0001"]
+        assert set(questions) == {"relevant_0", "evidence_0", "relevant_1", "evidence_1"}
+        assert questions["relevant_0"]["type"] == "noul"
+        assert questions["evidence_0"]["type"] == "score"
+        assert "criteria" in questions["evidence_0"]
+        assert "Test abstract." in questions["relevant_0"]["instructions"]
+
+    def test_build_rerank_questions_missing_abstract(self) -> None:
+        papers = [{"paper_id": "pmid:1", "title": "T", "abstract": None}]
+        questions = build_rerank_questions("q", papers)
+        assert "no abstract available" in questions["relevant_0"]["instructions"]
 
     def test_build_rerank_questions_respects_max(self) -> None:
         papers = [
-            {"arxiv_id": f"2401.{i:04d}", "title": f"Paper {i}", "abstract": ""}
+            {"paper_id": f"arxiv:2401.{i:04d}", "title": f"Paper {i}", "abstract": ""}
             for i in range(10)
         ]
         questions = build_rerank_questions("test", papers, max_papers_per_call=3)
@@ -252,11 +212,12 @@ class TestComputePriority:
 async def test_walker_search(db_path: str, settings: Settings, engine: MockDecisionEngine) -> None:
     walker = Walker(db_path, settings, engine)
     result = await walker.search("deep learning transformer")
+    walker.close()
     assert result.nodes_visited > 0
     assert result.decision_calls > 0
     assert len(result.final_papers) > 0
     for p in result.final_papers:
-        assert "arxiv_id" in p
+        assert p["paper_id"].startswith("arxiv:")
         assert "title" in p
 
 
@@ -266,9 +227,20 @@ async def test_walker_search_query_match(
 ) -> None:
     walker = Walker(db_path, settings, engine)
     result = await walker.search("transformer text classification")
+    walker.close()
     assert len(result.final_papers) > 0
-    ids = [p["arxiv_id"] for p in result.final_papers]
-    assert "2401.0001" in ids
+    ids = [p["paper_id"] for p in result.final_papers]
+    assert "arxiv:2401.0001" in ids
+
+
+@pytest.mark.asyncio
+async def test_walker_respects_inactive_collections(
+    db_path: str, settings: Settings, engine: MockDecisionEngine
+) -> None:
+    walker = Walker(db_path, settings, engine, collections=[])
+    result = await walker.search("transformer text classification")
+    walker.close()
+    assert result.final_papers == []
 
 
 @pytest.mark.asyncio
@@ -276,9 +248,9 @@ async def test_rerank_papers(
     db_path: str, settings: Settings, engine: MockDecisionEngine
 ) -> None:
     papers = [
-        {"arxiv_id": "2401.0001", "title": "Transformers for Text Classification",
+        {"paper_id": "arxiv:2401.0001", "title": "Transformers for Text Classification",
          "abstract": "We apply transformer architectures to text classification tasks."},
-        {"arxiv_id": "2401.0006", "title": "Large Language Model Training at Scale",
+        {"paper_id": "arxiv:2401.0006", "title": "Large Language Model Training at Scale",
          "abstract": "Techniques for training large language models efficiently."},
     ]
     result = await rerank_papers(engine, "deep learning", papers, chunk_size=25)

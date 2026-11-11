@@ -6,13 +6,14 @@ from typing import Any
 
 from arxiv_walker.config import Settings
 from arxiv_walker.decision.base import DecisionEngine, DecisionError
-from arxiv_walker.index.lexical import BM25Index
+from arxiv_walker.index.fts import QueryHits
 from arxiv_walker.index.metadata import MetadataStore
-from arxiv_walker.index.taxonomy import SearchNode, build_tree
+from arxiv_walker.index.taxonomy import SearchNode, load_tree
 from arxiv_walker.search.expansion import build_branch_questions
 from arxiv_walker.search.node import is_leaf, node_summary
 from arxiv_walker.search.priority import PriorityQueue, compute_priority
 from arxiv_walker.search.rerank import rerank_papers
+from arxiv_walker.store.schema import connect
 
 logger = logging.getLogger(__name__)
 
@@ -24,26 +25,40 @@ class WalkerResult:
     decision_calls: int = 0
     branches_scored: int = 0
     final_papers: list[dict[str, Any]] = field(default_factory=list)
+    lexical_hits: int = 0
 
 
 class Walker:
-    def __init__(self, db_path: str, settings: Settings, engine: DecisionEngine) -> None:
+    def __init__(
+        self,
+        db_path: str,
+        settings: Settings,
+        engine: DecisionEngine,
+        collections: list[str] | None = None,
+    ) -> None:
         self.db_path = db_path
         self.settings = settings
         self.engine = engine
-        self.tree = build_tree(db_path, settings)
-        self.bm25 = BM25Index(db_path)
-        self.meta = MetadataStore(db_path)
+        self.con = connect(db_path, read_only=True)
+        self.tree = load_tree(self.con, collections)
+        root = self.tree[0]
+        self.collections: list[str] = root.filters.get("collections", [])
+        self.meta = MetadataStore(self.con)
 
         self.children_map: dict[str, list[SearchNode]] = {}
         for node in self.tree:
             pid = node.parent_id or "root"
             self.children_map.setdefault(pid, []).append(node)
 
+    def close(self) -> None:
+        self.con.close()
+
     async def search(self, query: str) -> WalkerResult:
         root = next((n for n in self.tree if n.id == "root"), None)
-        if root is None:
+        if root is None or not self.collections:
             return WalkerResult()
+
+        hits = QueryHits(self.con, query, self.collections)
 
         queue = PriorityQueue()
         queue.push(root, 1.0)
@@ -67,19 +82,19 @@ class Walker:
             node, current_priority = popped
             nodes_visited += 1
 
-            children = self.children_map.get(node.id, [])
+            children = [c for c in self.children_map.get(node.id, []) if c.id != node.id]
 
             if is_leaf(node, self.settings) or not children:
-                hits = self.bm25.search(node, query, top_k=self.settings.search.bm25_top_k)
-                for hit in hits:
-                    if hit.arxiv_id in seen_paper_ids:
-                        continue
-                    paper = self.meta.get_paper(hit.arxiv_id)
-                    if paper is None:
-                        continue
-                    paper["score"] = hit.score
+                leaf_hits = [
+                    h for h in hits.top(node, top_k=self.settings.search.bm25_top_k)
+                    if h.paper_id not in seen_paper_ids
+                ]
+                papers = self.meta.get_papers([h.paper_id for h in leaf_hits])
+                scores = {h.paper_id: h.score for h in leaf_hits}
+                for paper in papers:
+                    paper["score"] = scores[paper["paper_id"]]
                     candidates.append(paper)
-                    seen_paper_ids.add(hit.arxiv_id)
+                    seen_paper_ids.add(paper["paper_id"])
                 continue
 
             questions = build_branch_questions(query, node, children)
@@ -113,11 +128,11 @@ class Walker:
 
             if self.settings.search.extra_lexical_branch:
                 best_child: SearchNode | None = None
-                best_score = -1.0
+                best_score = 0.0
                 for child in children:
-                    child_hits = self.bm25.search(child, query, top_k=1)
-                    if child_hits and child_hits[0].score > best_score:
-                        best_score = child_hits[0].score
+                    child_score = hits.best_score(child)
+                    if child_score > best_score:
+                        best_score = child_score
                         best_child = child
                 if best_child is not None and best_child.id not in {c.id for c in selected}:
                     selected.append(best_child)
@@ -135,7 +150,7 @@ class Walker:
         )
 
         final_papers_raw = reranked[: self.settings.search.final_top_k]
-        final_ids = [p["arxiv_id"] for p, _score in final_papers_raw]
+        final_ids = [p["paper_id"] for p, _score in final_papers_raw]
         final_papers = self.meta.get_papers(final_ids)
 
         return WalkerResult(
@@ -144,4 +159,5 @@ class Walker:
             decision_calls=decision_calls,
             branches_scored=branches_scored,
             final_papers=final_papers,
+            lexical_hits=hits.count,
         )

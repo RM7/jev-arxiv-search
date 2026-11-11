@@ -1,4 +1,5 @@
 data_dir: data
+searches_file: config/searches.yaml
 decision:
   backend: jev
   model: typesafe/jev-1.13

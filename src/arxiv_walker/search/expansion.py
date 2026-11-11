@@ -28,19 +28,19 @@ def build_branch_questions(
 def build_rerank_questions(
     query: str, papers: list[dict[str, Any]], max_papers_per_call: int = 25
 ) -> dict[str, dict]:
+    # Keys use the paper's position, so ids with ':' or '/' are never sent as keys.
     questions: dict[str, dict] = {}
-    for paper in papers[:max_papers_per_call]:
-        arxiv_id = paper["arxiv_id"]
+    for i, paper in enumerate(papers[:max_papers_per_call]):
         title = paper.get("title", "")
-        abstract = paper.get("abstract", "")
-        questions[f"relevant_{arxiv_id}"] = {
+        abstract = paper.get("abstract") or "(no abstract available)"
+        questions[f"relevant_{i}"] = {
             "type": "noul",
             "instructions": (
                 f'Is this paper substantively relevant to: "{query}"? '
                 f"Title: {title}. Abstract: {abstract}"
             ),
         }
-        questions[f"evidence_{arxiv_id}"] = {
+        questions[f"evidence_{i}"] = {
             "type": "score",
             "instructions": (
                 f'How directly does the evidence in this abstract address: "{query}"? '

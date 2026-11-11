@@ -1,0 +1,364 @@
+# Paper collections used by `arxiv-walker search`.
+#
+# Each entry is one search string against one database. Set `enabled: false`
+# to leave a collection out of the search; this takes effect immediately and
+# needs no recomputation. After adding or changing an entry, run
+#   uv run arxiv-walker fetch --name <name>     (or: fetch --all)
+#
+# Write `query` in the native syntax of the database:
+#   pubmed:    https://pubmed.ncbi.nlm.nih.gov/help/#search-tags  e.g. EEG[tiab], "Electroencephalography"[MeSH]
+#   europepmc: https://europepmc.org/searchsyntax                 e.g. TITLE_ABS:EEG, SRC:PPR (preprints only)
+#
+# Maintained automatically:
+#   hits        results of the search string in the database (`fetch --count-only`
+#               shows and records them before anything is downloaded)
+#   papers      stored papers after removing duplicates within the list
+#   unique      papers in no other collection; duplicates = papers - unique
+#   no_abstract papers without abstract (hardly rankable)
+searches:
+  - name: arxiv
+    source: arxiv   # the local Kaggle arXiv snapshot (`arxiv-walker ingest`)
+    enabled: true
+    papers: 3233527
+    unique: 3233322
+    duplicates: 205
+    no_abstract: 0
+    fetched_at: 2026-11-11 14:23
+
+  # Core list: EEG/ERP AND biomarker synonyms AND psychiatric disorders
+  # (title, abstract, keywords, MeSH via [tw]).
+  - name: eeg_biomarker_psychiatry_pubmed
+    source: pubmed
+    query: >-
+      (EEG[tw] OR EEGs[tw] OR electroencephalogra*[tw] OR qEEG[tw] OR
+      "event related potential*"[tw] OR "evoked potential*"[tw] OR "mismatch negativity"[tw] OR
+      P300[tw] OR P3a[tw] OR P3b[tw] OR "error related negativity"[tw] OR
+      "auditory steady state"[tw] OR "sleep spindle*"[tw] OR "resting state EEG"[tw] OR
+      "EEG microstate*"[tw] OR "frontal alpha asymmetry"[tw] OR aperiodic[tw] OR
+      "neural oscillation*"[tw] OR "brain oscillation*"[tw] OR "Electroencephalography"[MeSH] OR
+      "Evoked Potentials"[MeSH] OR "Brain Waves"[MeSH])
+      AND
+      (biomarker*[tw] OR marker*[tw] OR endophenotyp*[tw] OR signature*[tw] OR fingerprint*[tw] OR
+      predictor*[tw] OR indicator*[tw] OR "Biomarkers"[MeSH])
+      AND
+      (psychiatr*[tw] OR "mental disorder*"[tw] OR "mental illness*"[tw] OR "mental health"[tw] OR
+      psychopatholog*[tw] OR depress*[tw] OR bipolar[tw] OR mania[tw] OR manic[tw] OR
+      schizophreni*[tw] OR schizoaffective[tw] OR psychos*[tw] OR psychotic[tw] OR anxiety[tw] OR
+      "panic disorder"[tw] OR phobi*[tw] OR PTSD[tw] OR "posttraumatic stress"[tw] OR
+      "post-traumatic stress"[tw] OR "obsessive compulsive"[tw] OR OCD[tw] OR ADHD[tw] OR
+      "attention deficit"[tw] OR "hyperactivity disorder"[tw] OR autis*[tw] OR addict*[tw] OR
+      "substance use"[tw] OR "alcohol use disorder"[tw] OR "alcohol dependence"[tw] OR
+      alcoholism[tw] OR "eating disorder*"[tw] OR "anorexia nervosa"[tw] OR bulimi*[tw] OR
+      "binge eating"[tw] OR "borderline personality"[tw] OR "personality disorder*"[tw] OR
+      suicid*[tw] OR Tourette[tw] OR insomnia[tw] OR dementia[tw] OR neurodevelopmental[tw] OR
+      "Mental Disorders"[MeSH])
+    enabled: true
+    hits: 10959
+    counted_at: 2026-11-11 15:07
+    papers: 10852
+    unique: 0
+    duplicates: 10852
+    no_abstract: 148
+    fetched_at: 2026-11-11 15:07
+
+  # Same concepts in Europe PMC (title/abstract/keywords); adds non-MEDLINE journals.
+  - name: eeg_biomarker_psychiatry_europepmc
+    source: europepmc
+    query: >-
+      (TITLE_ABS:EEG OR TITLE_ABS:electroencephalogra* OR TITLE_ABS:qEEG OR
+      TITLE_ABS:"event related potential" OR TITLE_ABS:"event related potentials" OR
+      TITLE_ABS:"evoked potential" OR TITLE_ABS:"evoked potentials" OR
+      TITLE_ABS:"mismatch negativity" OR TITLE_ABS:P300 OR TITLE_ABS:P3a OR TITLE_ABS:P3b OR
+      TITLE_ABS:"error related negativity" OR TITLE_ABS:"auditory steady state" OR
+      TITLE_ABS:"sleep spindle" OR TITLE_ABS:"sleep spindles" OR TITLE_ABS:"EEG microstate" OR
+      TITLE_ABS:"EEG microstates" OR TITLE_ABS:"frontal alpha asymmetry" OR KW:EEG OR
+      KW:electroencephalogra* OR KW:qEEG OR KW:"event related potential" OR
+      KW:"event related potentials" OR KW:"evoked potential" OR KW:"evoked potentials" OR
+      KW:"mismatch negativity" OR KW:P300 OR KW:P3a OR KW:P3b OR KW:"error related negativity" OR
+      KW:"auditory steady state" OR KW:"sleep spindle" OR KW:"sleep spindles" OR
+      KW:"EEG microstate" OR KW:"EEG microstates" OR KW:"frontal alpha asymmetry")
+      AND
+      (TITLE_ABS:biomarker* OR TITLE_ABS:marker* OR TITLE_ABS:endophenotyp* OR
+      TITLE_ABS:signature* OR TITLE_ABS:fingerprint* OR TITLE_ABS:predictor* OR
+      TITLE_ABS:indicator* OR KW:biomarker* OR KW:marker* OR KW:endophenotyp* OR KW:signature* OR
+      KW:fingerprint* OR KW:predictor* OR KW:indicator*)
+      AND
+      (TITLE_ABS:psychiatr* OR TITLE_ABS:"mental disorder*" OR TITLE_ABS:"mental illness*" OR
+      TITLE_ABS:"mental health" OR TITLE_ABS:psychopatholog* OR TITLE_ABS:depress* OR
+      TITLE_ABS:bipolar OR TITLE_ABS:mania OR TITLE_ABS:manic OR TITLE_ABS:schizophreni* OR
+      TITLE_ABS:schizoaffective OR TITLE_ABS:psychos* OR TITLE_ABS:psychotic OR
+      TITLE_ABS:anxiety OR TITLE_ABS:"panic disorder" OR TITLE_ABS:phobi* OR TITLE_ABS:PTSD OR
+      TITLE_ABS:"posttraumatic stress" OR TITLE_ABS:"post-traumatic stress" OR
+      TITLE_ABS:"obsessive compulsive" OR TITLE_ABS:OCD OR TITLE_ABS:ADHD OR
+      TITLE_ABS:"attention deficit" OR TITLE_ABS:"hyperactivity disorder" OR TITLE_ABS:autis* OR
+      TITLE_ABS:addict* OR TITLE_ABS:"substance use" OR TITLE_ABS:"alcohol use disorder" OR
+      TITLE_ABS:"alcohol dependence" OR TITLE_ABS:alcoholism OR TITLE_ABS:"eating disorder*" OR
+      TITLE_ABS:"anorexia nervosa" OR TITLE_ABS:bulimi* OR TITLE_ABS:"binge eating" OR
+      TITLE_ABS:"borderline personality" OR TITLE_ABS:"personality disorder*" OR
+      TITLE_ABS:suicid* OR TITLE_ABS:Tourette OR TITLE_ABS:insomnia OR TITLE_ABS:dementia OR
+      TITLE_ABS:neurodevelopmental OR KW:psychiatr* OR KW:"mental disorder*" OR
+      KW:"mental illness*" OR KW:"mental health" OR KW:psychopatholog* OR KW:depress* OR
+      KW:bipolar OR KW:mania OR KW:manic OR KW:schizophreni* OR KW:schizoaffective OR
+      KW:psychos* OR KW:psychotic OR KW:anxiety OR KW:"panic disorder" OR KW:phobi* OR KW:PTSD OR
+      KW:"posttraumatic stress" OR KW:"post-traumatic stress" OR KW:"obsessive compulsive" OR
+      KW:OCD OR KW:ADHD OR KW:"attention deficit" OR KW:"hyperactivity disorder" OR KW:autis* OR
+      KW:addict* OR KW:"substance use" OR KW:"alcohol use disorder" OR KW:"alcohol dependence" OR
+      KW:alcoholism OR KW:"eating disorder*" OR KW:"anorexia nervosa" OR KW:bulimi* OR
+      KW:"binge eating" OR KW:"borderline personality" OR KW:"personality disorder*" OR
+      KW:suicid* OR KW:Tourette OR KW:insomnia OR KW:dementia OR KW:neurodevelopmental)
+    enabled: true
+    hits: 9642
+    counted_at: 2026-11-11 15:10
+    papers: 9322
+    unique: 153
+    duplicates: 9169
+    no_abstract: 121
+    fetched_at: 2026-11-11 15:10
+
+  # Full text: EEG in the METHODS section, biomarker anywhere in the text, psychiatric
+  # disorder in title/abstract. Finds EEG studies whose abstract does not mention EEG.
+  - name: eeg_biomarker_psychiatry_fulltext_europepmc
+    source: europepmc
+    query: >-
+      (METHODS:EEG OR METHODS:electroencephalogra* OR METHODS:qEEG OR
+      METHODS:"event related potential" OR METHODS:"event related potentials" OR
+      METHODS:"evoked potential" OR METHODS:"evoked potentials" OR
+      METHODS:"mismatch negativity" OR METHODS:P300 OR METHODS:P3a OR METHODS:P3b OR
+      METHODS:"error related negativity" OR METHODS:"auditory steady state" OR
+      METHODS:"sleep spindle" OR METHODS:"sleep spindles" OR METHODS:"EEG microstate" OR
+      METHODS:"EEG microstates" OR METHODS:"frontal alpha asymmetry")
+      AND
+      (biomarker* OR endophenotyp*)
+      AND
+      (TITLE_ABS:psychiatr* OR TITLE_ABS:"mental disorder*" OR TITLE_ABS:"mental illness*" OR
+      TITLE_ABS:"mental health" OR TITLE_ABS:psychopatholog* OR TITLE_ABS:depress* OR
+      TITLE_ABS:bipolar OR TITLE_ABS:mania OR TITLE_ABS:manic OR TITLE_ABS:schizophreni* OR
+      TITLE_ABS:schizoaffective OR TITLE_ABS:psychos* OR TITLE_ABS:psychotic OR
+      TITLE_ABS:anxiety OR TITLE_ABS:"panic disorder" OR TITLE_ABS:phobi* OR TITLE_ABS:PTSD OR
+      TITLE_ABS:"posttraumatic stress" OR TITLE_ABS:"post-traumatic stress" OR
+      TITLE_ABS:"obsessive compulsive" OR TITLE_ABS:OCD OR TITLE_ABS:ADHD OR
+      TITLE_ABS:"attention deficit" OR TITLE_ABS:"hyperactivity disorder" OR TITLE_ABS:autis* OR
+      TITLE_ABS:addict* OR TITLE_ABS:"substance use" OR TITLE_ABS:"alcohol use disorder" OR
+      TITLE_ABS:"alcohol dependence" OR TITLE_ABS:alcoholism OR TITLE_ABS:"eating disorder*" OR
+      TITLE_ABS:"anorexia nervosa" OR TITLE_ABS:bulimi* OR TITLE_ABS:"binge eating" OR
+      TITLE_ABS:"borderline personality" OR TITLE_ABS:"personality disorder*" OR
+      TITLE_ABS:suicid* OR TITLE_ABS:Tourette OR TITLE_ABS:insomnia OR TITLE_ABS:dementia OR
+      TITLE_ABS:neurodevelopmental OR KW:psychiatr* OR KW:"mental disorder*" OR
+      KW:"mental illness*" OR KW:"mental health" OR KW:psychopatholog* OR KW:depress* OR
+      KW:bipolar OR KW:mania OR KW:manic OR KW:schizophreni* OR KW:schizoaffective OR
+      KW:psychos* OR KW:psychotic OR KW:anxiety OR KW:"panic disorder" OR KW:phobi* OR KW:PTSD OR
+      KW:"posttraumatic stress" OR KW:"post-traumatic stress" OR KW:"obsessive compulsive" OR
+      KW:OCD OR KW:ADHD OR KW:"attention deficit" OR KW:"hyperactivity disorder" OR KW:autis* OR
+      KW:addict* OR KW:"substance use" OR KW:"alcohol use disorder" OR KW:"alcohol dependence" OR
+      KW:alcoholism OR KW:"eating disorder*" OR KW:"anorexia nervosa" OR KW:bulimi* OR
+      KW:"binge eating" OR KW:"borderline personality" OR KW:"personality disorder*" OR
+      KW:suicid* OR KW:Tourette OR KW:insomnia OR KW:dementia OR KW:neurodevelopmental)
+    enabled: true
+    hits: 6852
+    counted_at: 2026-11-11 15:11
+    papers: 6832
+    unique: 2322
+    duplicates: 4510
+    no_abstract: 34
+    fetched_at: 2026-11-11 15:11
+
+  # Transdiagnostic / dimensional EEG research (RDoC, HiTOP, p factor, ...).
+  - name: eeg_transdiagnostic_pubmed
+    source: pubmed
+    query: >-
+      (EEG[tw] OR EEGs[tw] OR electroencephalogra*[tw] OR qEEG[tw] OR
+      "event related potential*"[tw] OR "evoked potential*"[tw] OR "mismatch negativity"[tw] OR
+      P300[tw] OR P3a[tw] OR P3b[tw] OR "error related negativity"[tw] OR
+      "auditory steady state"[tw] OR "sleep spindle*"[tw] OR "resting state EEG"[tw] OR
+      "EEG microstate*"[tw] OR "frontal alpha asymmetry"[tw] OR aperiodic[tw] OR
+      "neural oscillation*"[tw] OR "brain oscillation*"[tw] OR "Electroencephalography"[MeSH] OR
+      "Evoked Potentials"[MeSH] OR "Brain Waves"[MeSH])
+      AND
+      (transdiagnost*[tw] OR "trans-diagnostic"[tw] OR "cross-diagnostic"[tw] OR
+      "cross-disorder"[tw] OR "across disorders"[tw] OR "across diagnoses"[tw] OR
+      "across diagnostic"[tw] OR RDoC[tw] OR "research domain criteria"[tw] OR HiTOP[tw] OR
+      "p factor"[tw] OR "general psychopathology"[tw] OR "dimensional psychopathology"[tw] OR
+      "shared neurobiolog*"[tw])
+    enabled: true
+    hits: 382
+    counted_at: 2026-11-11 15:11
+    papers: 382
+    unique: 1
+    duplicates: 381
+    no_abstract: 2
+    fetched_at: 2026-11-11 15:11
+
+  # Transdiagnostic EEG research in Europe PMC (title/abstract/keywords).
+  - name: eeg_transdiagnostic_europepmc
+    source: europepmc
+    query: >-
+      (TITLE_ABS:EEG OR TITLE_ABS:electroencephalogra* OR TITLE_ABS:qEEG OR
+      TITLE_ABS:"event related potential" OR TITLE_ABS:"event related potentials" OR
+      TITLE_ABS:"evoked potential" OR TITLE_ABS:"evoked potentials" OR
+      TITLE_ABS:"mismatch negativity" OR TITLE_ABS:P300 OR TITLE_ABS:P3a OR TITLE_ABS:P3b OR
+      TITLE_ABS:"error related negativity" OR TITLE_ABS:"auditory steady state" OR
+      TITLE_ABS:"sleep spindle" OR TITLE_ABS:"sleep spindles" OR TITLE_ABS:"EEG microstate" OR
+      TITLE_ABS:"EEG microstates" OR TITLE_ABS:"frontal alpha asymmetry" OR KW:EEG OR
+      KW:electroencephalogra* OR KW:qEEG OR KW:"event related potential" OR
+      KW:"event related potentials" OR KW:"evoked potential" OR KW:"evoked potentials" OR
+      KW:"mismatch negativity" OR KW:P300 OR KW:P3a OR KW:P3b OR KW:"error related negativity" OR
+      KW:"auditory steady state" OR KW:"sleep spindle" OR KW:"sleep spindles" OR
+      KW:"EEG microstate" OR KW:"EEG microstates" OR KW:"frontal alpha asymmetry")
+      AND
+      (TITLE_ABS:transdiagnost* OR TITLE_ABS:"trans-diagnostic" OR TITLE_ABS:"cross-diagnostic" OR
+      TITLE_ABS:"cross-disorder" OR TITLE_ABS:"across disorders" OR
+      TITLE_ABS:"across diagnoses" OR TITLE_ABS:RDoC OR TITLE_ABS:"research domain criteria" OR
+      TITLE_ABS:HiTOP OR TITLE_ABS:"p factor" OR TITLE_ABS:"general psychopathology" OR
+      TITLE_ABS:"dimensional psychopathology" OR KW:transdiagnost* OR KW:"trans-diagnostic" OR
+      KW:"cross-diagnostic" OR KW:"cross-disorder" OR KW:"across disorders" OR
+      KW:"across diagnoses" OR KW:RDoC OR KW:"research domain criteria" OR KW:HiTOP OR
+      KW:"p factor" OR KW:"general psychopathology" OR KW:"dimensional psychopathology")
+    enabled: true
+    hits: 451
+    counted_at: 2026-11-11 15:11
+    papers: 426
+    unique: 5
+    duplicates: 421
+    no_abstract: 3
+    fetched_at: 2026-11-11 15:11
+
+  # Full text: EEG in the METHODS section, transdiagnostic in title/abstract.
+  - name: eeg_transdiagnostic_fulltext_europepmc
+    source: europepmc
+    query: >-
+      (METHODS:EEG OR METHODS:electroencephalogra* OR METHODS:qEEG OR
+      METHODS:"event related potential" OR METHODS:"event related potentials" OR
+      METHODS:"evoked potential" OR METHODS:"evoked potentials" OR
+      METHODS:"mismatch negativity" OR METHODS:P300 OR METHODS:P3a OR METHODS:P3b OR
+      METHODS:"error related negativity" OR METHODS:"auditory steady state" OR
+      METHODS:"sleep spindle" OR METHODS:"sleep spindles" OR METHODS:"EEG microstate" OR
+      METHODS:"EEG microstates" OR METHODS:"frontal alpha asymmetry")
+      AND
+      (TITLE_ABS:transdiagnost* OR TITLE_ABS:"trans-diagnostic" OR TITLE_ABS:"cross-diagnostic" OR
+      TITLE_ABS:"cross-disorder" OR TITLE_ABS:"across disorders" OR
+      TITLE_ABS:"across diagnoses" OR TITLE_ABS:RDoC OR TITLE_ABS:"research domain criteria" OR
+      TITLE_ABS:HiTOP OR TITLE_ABS:"p factor" OR TITLE_ABS:"general psychopathology" OR
+      TITLE_ABS:"dimensional psychopathology" OR KW:transdiagnost* OR KW:"trans-diagnostic" OR
+      KW:"cross-diagnostic" OR KW:"cross-disorder" OR KW:"across disorders" OR
+      KW:"across diagnoses" OR KW:RDoC OR KW:"research domain criteria" OR KW:HiTOP OR
+      KW:"p factor" OR KW:"general psychopathology" OR KW:"dimensional psychopathology")
+    enabled: true
+    hits: 285
+    counted_at: 2026-11-11 15:11
+    papers: 285
+    unique: 66
+    duplicates: 219
+    no_abstract: 0
+    fetched_at: 2026-11-11 15:11
+
+  # Preprints (medRxiv, bioRxiv, PsyArXiv, ...): EEG AND (biomarker OR psychiatric).
+  - name: eeg_preprints_europepmc
+    source: europepmc
+    query: >-
+      (TITLE_ABS:EEG OR TITLE_ABS:electroencephalogra* OR TITLE_ABS:qEEG OR
+      TITLE_ABS:"event related potential" OR TITLE_ABS:"event related potentials" OR
+      TITLE_ABS:"evoked potential" OR TITLE_ABS:"evoked potentials" OR
+      TITLE_ABS:"mismatch negativity" OR TITLE_ABS:P300 OR TITLE_ABS:P3a OR TITLE_ABS:P3b OR
+      TITLE_ABS:"error related negativity" OR TITLE_ABS:"auditory steady state" OR
+      TITLE_ABS:"sleep spindle" OR TITLE_ABS:"sleep spindles" OR TITLE_ABS:"EEG microstate" OR
+      TITLE_ABS:"EEG microstates" OR TITLE_ABS:"frontal alpha asymmetry" OR KW:EEG OR
+      KW:electroencephalogra* OR KW:qEEG OR KW:"event related potential" OR
+      KW:"event related potentials" OR KW:"evoked potential" OR KW:"evoked potentials" OR
+      KW:"mismatch negativity" OR KW:P300 OR KW:P3a OR KW:P3b OR KW:"error related negativity" OR
+      KW:"auditory steady state" OR KW:"sleep spindle" OR KW:"sleep spindles" OR
+      KW:"EEG microstate" OR KW:"EEG microstates" OR KW:"frontal alpha asymmetry")
+      AND
+      (TITLE_ABS:biomarker* OR TITLE_ABS:marker* OR TITLE_ABS:endophenotyp* OR
+      TITLE_ABS:signature* OR TITLE_ABS:fingerprint* OR TITLE_ABS:predictor* OR
+      TITLE_ABS:indicator* OR KW:biomarker* OR KW:marker* OR KW:endophenotyp* OR KW:signature* OR
+      KW:fingerprint* OR KW:predictor* OR KW:indicator* OR TITLE_ABS:psychiatr* OR
+      TITLE_ABS:"mental disorder*" OR TITLE_ABS:"mental illness*" OR TITLE_ABS:"mental health" OR
+      TITLE_ABS:psychopatholog* OR TITLE_ABS:depress* OR TITLE_ABS:bipolar OR TITLE_ABS:mania OR
+      TITLE_ABS:manic OR TITLE_ABS:schizophreni* OR TITLE_ABS:schizoaffective OR
+      TITLE_ABS:psychos* OR TITLE_ABS:psychotic OR TITLE_ABS:anxiety OR
+      TITLE_ABS:"panic disorder" OR TITLE_ABS:phobi* OR TITLE_ABS:PTSD OR
+      TITLE_ABS:"posttraumatic stress" OR TITLE_ABS:"post-traumatic stress" OR
+      TITLE_ABS:"obsessive compulsive" OR TITLE_ABS:OCD OR TITLE_ABS:ADHD OR
+      TITLE_ABS:"attention deficit" OR TITLE_ABS:"hyperactivity disorder" OR TITLE_ABS:autis* OR
+      TITLE_ABS:addict* OR TITLE_ABS:"substance use" OR TITLE_ABS:"alcohol use disorder" OR
+      TITLE_ABS:"alcohol dependence" OR TITLE_ABS:alcoholism OR TITLE_ABS:"eating disorder*" OR
+      TITLE_ABS:"anorexia nervosa" OR TITLE_ABS:bulimi* OR TITLE_ABS:"binge eating" OR
+      TITLE_ABS:"borderline personality" OR TITLE_ABS:"personality disorder*" OR
+      TITLE_ABS:suicid* OR TITLE_ABS:Tourette OR TITLE_ABS:insomnia OR TITLE_ABS:dementia OR
+      TITLE_ABS:neurodevelopmental OR KW:psychiatr* OR KW:"mental disorder*" OR
+      KW:"mental illness*" OR KW:"mental health" OR KW:psychopatholog* OR KW:depress* OR
+      KW:bipolar OR KW:mania OR KW:manic OR KW:schizophreni* OR KW:schizoaffective OR
+      KW:psychos* OR KW:psychotic OR KW:anxiety OR KW:"panic disorder" OR KW:phobi* OR KW:PTSD OR
+      KW:"posttraumatic stress" OR KW:"post-traumatic stress" OR KW:"obsessive compulsive" OR
+      KW:OCD OR KW:ADHD OR KW:"attention deficit" OR KW:"hyperactivity disorder" OR KW:autis* OR
+      KW:addict* OR KW:"substance use" OR KW:"alcohol use disorder" OR KW:"alcohol dependence" OR
+      KW:alcoholism OR KW:"eating disorder*" OR KW:"anorexia nervosa" OR KW:bulimi* OR
+      KW:"binge eating" OR KW:"borderline personality" OR KW:"personality disorder*" OR
+      KW:suicid* OR KW:Tourette OR KW:insomnia OR KW:dementia OR KW:neurodevelopmental)
+      AND
+      SRC:PPR
+    enabled: true
+    hits: 4729
+    counted_at: 2026-11-11 15:14
+    papers: 4594
+    unique: 2191
+    duplicates: 2403
+    no_abstract: 0
+    fetched_at: 2026-11-11 15:14
+
+  # Broad safety net: EEG AND psychiatric disorders without any biomarker term. Many
+  # biomarker studies never say 'biomarker' (e.g. 'P300 amplitude in the diagnosis of ...').
+  # Also contains treatment studies (neurofeedback, TMS); the ranking sorts them out.
+  - name: eeg_psychiatry_broad_pubmed
+    source: pubmed
+    query: >-
+      (EEG[tw] OR EEGs[tw] OR electroencephalogra*[tw] OR qEEG[tw] OR
+      "event related potential*"[tw] OR "evoked potential*"[tw] OR "mismatch negativity"[tw] OR
+      P300[tw] OR P3a[tw] OR P3b[tw] OR "error related negativity"[tw] OR
+      "auditory steady state"[tw] OR "sleep spindle*"[tw] OR "resting state EEG"[tw] OR
+      "EEG microstate*"[tw] OR "frontal alpha asymmetry"[tw] OR aperiodic[tw] OR
+      "neural oscillation*"[tw] OR "brain oscillation*"[tw] OR "Electroencephalography"[MeSH] OR
+      "Evoked Potentials"[MeSH] OR "Brain Waves"[MeSH])
+      AND
+      (psychiatr*[tw] OR "mental disorder*"[tw] OR "mental illness*"[tw] OR "mental health"[tw] OR
+      psychopatholog*[tw] OR depress*[tw] OR bipolar[tw] OR mania[tw] OR manic[tw] OR
+      schizophreni*[tw] OR schizoaffective[tw] OR psychos*[tw] OR psychotic[tw] OR anxiety[tw] OR
+      "panic disorder"[tw] OR phobi*[tw] OR PTSD[tw] OR "posttraumatic stress"[tw] OR
+      "post-traumatic stress"[tw] OR "obsessive compulsive"[tw] OR OCD[tw] OR ADHD[tw] OR
+      "attention deficit"[tw] OR "hyperactivity disorder"[tw] OR autis*[tw] OR addict*[tw] OR
+      "substance use"[tw] OR "alcohol use disorder"[tw] OR "alcohol dependence"[tw] OR
+      alcoholism[tw] OR "eating disorder*"[tw] OR "anorexia nervosa"[tw] OR bulimi*[tw] OR
+      "binge eating"[tw] OR "borderline personality"[tw] OR "personality disorder*"[tw] OR
+      suicid*[tw] OR Tourette[tw] OR insomnia[tw] OR dementia[tw] OR neurodevelopmental[tw] OR
+      "Mental Disorders"[MeSH])
+    enabled: true
+    hits: 73936
+    counted_at: 2026-11-11 15:24
+    papers: 71616
+    unique: 58152
+    duplicates: 13464
+    no_abstract: 10641
+    fetched_at: 2026-11-11 15:24
+
+  # EEG biomarkers of all diseases (neurology, sleep, anaesthesia, ...), not only psychiatry.
+  - name: eeg_biomarker_all_diseases_pubmed
+    source: pubmed
+    query: >-
+      (EEG[tw] OR EEGs[tw] OR electroencephalogra*[tw] OR qEEG[tw] OR
+      "event related potential*"[tw] OR "evoked potential*"[tw] OR "mismatch negativity"[tw] OR
+      P300[tw] OR P3a[tw] OR P3b[tw] OR "error related negativity"[tw] OR
+      "auditory steady state"[tw] OR "sleep spindle*"[tw] OR "resting state EEG"[tw] OR
+      "EEG microstate*"[tw] OR "frontal alpha asymmetry"[tw] OR aperiodic[tw] OR
+      "neural oscillation*"[tw] OR "brain oscillation*"[tw] OR "Electroencephalography"[MeSH] OR
+      "Evoked Potentials"[MeSH] OR "Brain Waves"[MeSH])
+      AND
+      (biomarker*[tw] OR marker*[tw] OR endophenotyp*[tw] OR signature*[tw] OR fingerprint*[tw] OR
+      predictor*[tw] OR indicator*[tw] OR "Biomarkers"[MeSH])
+    enabled: true
+    hits: 32181
+    counted_at: 2026-11-11 15:29
+    papers: 31376
+    unique: 19565
+    duplicates: 11811
+    no_abstract: 465
+    fetched_at: 2026-11-11 15:29
