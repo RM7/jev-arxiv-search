@@ -1,0 +1,411 @@
+"""The extraction run: triage -> access -> claude -> jev_fields, resumable per paper."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import duckdb
+
+from arxiv_walker.config import Settings
+from arxiv_walker.decision.base import DecisionEngine, DecisionError
+from arxiv_walker.extract import fulltext
+from arxiv_walker.extract.access import OPEN_ACCESS, AccessChecker
+from arxiv_walker.extract.claude_cli import (
+    ClaudeCLI,
+    ClaudeError,
+    ClaudeUnavailableError,
+    UsageLimitError,
+    load_prompt,
+)
+from arxiv_walker.extract.jev_fields import finding_fields, paper_fields, triage
+from arxiv_walker.extract.jobs import (
+    RunControl,
+    candidate_papers,
+    create_extract_schema,
+    done_steps,
+    duplicate_groups,
+    reset_steps,
+    set_status,
+)
+from arxiv_walker.extract.schema import PROMPT_VERSION, PaperExtraction, json_schema
+
+logger = logging.getLogger(__name__)
+
+FINDING_FIELDS = (
+    "biomarker", "aliases", "calculation", "biomarker_property", "use_case",
+    "effect_size_performance", "physiological_interpretation",
+    "physiological_interpretation_provenance", "higher_order_physiological_process",
+    "cognitive_process", "cognitive_process_provenance", "higher_order_cognitive_process",
+    "associated_symptoms", "associated_symptoms_provenance", "evidence_quote",
+)
+
+
+class PipelinePausedError(Exception):
+    """Stop the run cleanly; everything done so far is saved."""
+
+    def __init__(self, reason: str, reset: str = "") -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.reset = reset
+
+
+@dataclass
+class RunResult:
+    selected: int = 0
+    completed: int = 0
+    triaged: int = 0
+    errors: list[str] = field(default_factory=list)
+    paused: str = ""
+    reset: str = ""
+    duplicates_skipped: int = 0
+
+
+def _rank(paper_id: str, seed: int) -> int:
+    """Deterministic random order of papers for a given seed."""
+    return int(hashlib.sha1(f"{seed}:{paper_id}".encode()).hexdigest()[:15], 16)
+
+
+def _join(values: list[str]) -> str:
+    return "; ".join(v.strip() for v in values if v and v.strip())
+
+
+class ExtractionPipeline:
+    def __init__(
+        self,
+        con: duckdb.DuckDBPyConnection,
+        settings: Settings,
+        engine: DecisionEngine,
+        claude: ClaudeCLI,
+        access: AccessChecker,
+        control: RunControl,
+        data_dir: Path,
+        echo: Callable[[str], None] = print,
+    ) -> None:
+        self.con = con
+        self.settings = settings
+        self.cfg = settings.extract
+        self.engine = engine
+        self.claude = claude
+        self.access = access
+        self.control = control
+        self.pdf_dir = data_dir / "pdfs"
+        self.oa_pdf_dir = self.pdf_dir / "oa"
+        self.echo = echo
+        self.system_prompt = load_prompt("extract_prompt_en.md")
+        self.schema = json_schema()
+        create_extract_schema(con)
+
+    # ---------- selection ----------
+
+    def prepare(self, seed: int) -> int:
+        """Register all candidate papers once, with sample order and duplicate links."""
+        papers = candidate_papers(self.con, self.cfg.collections)
+        known = {r[0] for r in self.con.execute("SELECT paper_id FROM extract_papers").fetchall()}
+        duplicates = duplicate_groups(papers)
+        new_rows = [
+            (p["paper_id"], _rank(p["paper_id"], seed), duplicates.get(p["paper_id"]))
+            for p in papers if p["paper_id"] not in known
+        ]
+        if new_rows:
+            self.con.executemany(
+                "INSERT INTO extract_papers (paper_id, sample_rank, duplicate_of) VALUES (?, ?, ?)",
+                new_rows,
+            )
+        for dup, rep in duplicates.items():
+            self.con.execute(
+                "UPDATE extract_papers SET duplicate_of = ? WHERE paper_id = ?", [rep, dup]
+            )
+        return len(duplicates)
+
+    def _selected_count(self) -> int:
+        return self.con.execute(
+            "SELECT COUNT(*) FROM extract_papers WHERE selected"
+        ).fetchone()[0]
+
+    def _papers(self, ids: list[str]) -> list[dict[str, Any]]:
+        if not ids:
+            return []
+        rows = self.con.execute(
+            "SELECT paper_id, title, abstract, doi, pmcid, submitted_at FROM papers "
+            f"WHERE paper_id IN ({', '.join('?' for _ in ids)})",
+            ids,
+        ).fetchall()
+        cols = ("paper_id", "title", "abstract", "doi", "pmcid", "submitted_at")
+        by_id = {r[0]: dict(zip(cols, r)) for r in rows}
+        return [by_id[i] for i in ids if i in by_id]
+
+    async def _triage_until(self, limit: int) -> int:
+        """Triage papers in sample order until `limit` relevant ones are selected (0 = all)."""
+        triaged = 0
+        # Relevant papers triaged earlier but left out by a smaller limit come first.
+        missing = None if limit == 0 else limit - self._selected_count()
+        if missing is None or missing > 0:
+            self.con.execute(
+                f"""
+                UPDATE extract_papers SET selected = true WHERE paper_id IN (
+                    SELECT paper_id FROM extract_papers
+                    WHERE NOT selected AND duplicate_of IS NULL AND relevant_p >= ?
+                    ORDER BY sample_rank {'' if missing is None else 'LIMIT ' + str(missing)}
+                )
+                """,
+                [self.cfg.triage_threshold],
+            )
+        while limit == 0 or self._selected_count() < limit:
+            self._check_stop()
+            ids = [
+                r[0] for r in self.con.execute(
+                    """
+                    SELECT e.paper_id FROM extract_papers e
+                    LEFT JOIN extract_jobs j ON j.paper_id = e.paper_id AND j.step = 'triage'
+                    WHERE e.duplicate_of IS NULL AND (j.status IS NULL OR j.status <> 'done')
+                    ORDER BY e.sample_rank LIMIT ?
+                    """,
+                    [self.cfg.triage_chunk_size],
+                ).fetchall()
+            ]
+            if not ids:
+                break
+            papers = self._papers(ids)
+            try:
+                scores = await triage(self.engine, papers)
+            except DecisionError as e:
+                raise PipelinePausedError(f"Jev not reachable during triage: {e}") from e
+            for paper, (p_rel, p_rev) in zip(papers, scores):
+                relevant = p_rel >= self.cfg.triage_threshold
+                select = relevant and (limit == 0 or self._selected_count() < limit)
+                self.con.execute(
+                    "UPDATE extract_papers SET relevant_p = ?, is_review_p = ?, "
+                    "selected = selected OR ? WHERE paper_id = ?",
+                    [p_rel, p_rev, select, paper["paper_id"]],
+                )
+                set_status(self.con, paper["paper_id"], "triage", "done")
+                triaged += 1
+            self._progress(stage="triage", triaged_now=triaged)
+        return triaged
+
+    # ---------- per paper ----------
+
+    def _check_stop(self) -> None:
+        if self.control.should_stop():
+            raise PipelinePausedError("paused by user")
+
+    def _progress(self, **extra: Any) -> None:
+        counts = dict(self.con.execute(
+            "SELECT step, COUNT(*) FROM extract_jobs WHERE status = 'done' GROUP BY 1"
+        ).fetchall())
+        self.control.write_progress(
+            running=True,
+            selected=self._selected_count(),
+            done_per_step=counts,
+            **extra,
+        )
+
+    def _text_for(self, paper: dict[str, Any], access_row: tuple) -> tuple[str, str]:
+        """(text for Claude, analysis_basis)."""
+        header = f"# Title\n{paper['title']}\n\n# Abstract\n{paper['abstract'] or '(none)'}"
+        max_chars = self.cfg.max_fulltext_chars
+
+        pdf = fulltext.pdf_for_paper(self.con, paper["paper_id"])
+        if pdf is not None:
+            text = fulltext.pdf_text(pdf, max_chars)
+            if text:
+                return f"{header}\n\n# Full text (PDF)\n{text}", "fulltext (PDF)"
+
+        if paper["pmcid"]:
+            xml = self.access.epmc_fulltext_xml(paper["pmcid"])
+            if xml:
+                text = fulltext.jats_sections(xml, max_chars)
+                if text:
+                    return f"{header}\n\n# Full text\n{text}", "fulltext (PMC XML)"
+
+        status, pdf_url = access_row
+        if status == OPEN_ACCESS and pdf_url:
+            safe_id = paper["paper_id"].replace(":", "_").replace("/", "_")
+            path = self.oa_pdf_dir / f"{safe_id}.pdf"
+            if path.exists() or self.access.download(pdf_url, path):
+                text = fulltext.pdf_text(path, max_chars)
+                if text:
+                    return f"{header}\n\n# Full text (open-access PDF)\n{text}", "fulltext (PDF)"
+        return header, "abstract"
+
+    def _step_access(self, paper: dict[str, Any]) -> None:
+        year = paper["submitted_at"].year if paper["submitted_at"] else None
+        has_xml = bool(paper["pmcid"]) and self.access.epmc_fulltext_xml(paper["pmcid"]) is not None
+        acc = self.access.check(paper["doi"] or "", paper["pmcid"] or "", year, has_xml)
+        self.con.execute(
+            "UPDATE extract_papers SET fulltext_access = ?, access_url = ?, oa_pdf_url = ? "
+            "WHERE paper_id = ?",
+            [acc.status, acc.url, acc.pdf_url, paper["paper_id"]],
+        )
+        set_status(self.con, paper["paper_id"], "access", "done")
+
+    def _step_claude(self, paper: dict[str, Any]) -> None:
+        row = self.con.execute(
+            "SELECT fulltext_access, oa_pdf_url FROM extract_papers WHERE paper_id = ?",
+            [paper["paper_id"]],
+        ).fetchone()
+        text, basis = self._text_for(paper, (row[0] or "", row[1] or "") if row else ("", ""))
+        try:
+            result = self.claude.ask(self.system_prompt, text, PaperExtraction, self.schema)
+        except UsageLimitError as e:
+            raise PipelinePausedError(f"Claude usage limit reached: {e}", e.reset) from e
+        except ClaudeUnavailableError as e:
+            raise PipelinePausedError(str(e), e.reset) from e
+        except ClaudeError as e:
+            set_status(self.con, paper["paper_id"], "claude", "error", str(e)[:500])
+            raise
+        version = f"{self.claude.version_tag} / prompt {PROMPT_VERSION} / {datetime.now():%Y-%m-%d}"
+        self._replace_findings(paper["paper_id"], result, version)
+        self.con.execute(
+            "UPDATE extract_papers SET analysis_basis = ?, covariates = ?, "
+            "extraction_version = ? WHERE paper_id = ?",
+            [basis, _join(result.covariates), version, paper["paper_id"]],
+        )
+        set_status(self.con, paper["paper_id"], "claude", "done")
+
+    def _replace_findings(self, paper_id: str, result: PaperExtraction, version: str) -> None:
+        self.con.execute(
+            "INSERT INTO extract_findings_history "
+            "SELECT *, now() FROM extract_findings WHERE paper_id = ?",
+            [paper_id],
+        )
+        self.con.execute("DELETE FROM extract_findings WHERE paper_id = ?", [paper_id])
+        for i, f in enumerate(result.biomarkers):
+            values = f.model_dump()
+            row = [
+                _join(v) if isinstance(v, list) else v
+                for v in (values[k] for k in FINDING_FIELDS)
+            ]
+            self.con.execute(
+                "INSERT INTO extract_findings (paper_id, finding_idx, "
+                f"{', '.join(FINDING_FIELDS)}, claude_confidence, extraction_version) "
+                f"VALUES (?, ?, {', '.join('?' for _ in FINDING_FIELDS)}, ?, ?)",
+                [paper_id, i, *row, f.confidence, version],
+            )
+
+    async def _step_jev_fields(self, paper: dict[str, Any]) -> None:
+        cov = self.con.execute(
+            "SELECT covariates FROM extract_papers WHERE paper_id = ?", [paper["paper_id"]]
+        ).fetchone()[0] or ""
+        rows = self.con.execute(
+            "SELECT finding_idx, biomarker, calculation, use_case, physiological_interpretation, "
+            "evidence_quote FROM extract_findings WHERE paper_id = ? ORDER BY finding_idx",
+            [paper["paper_id"]],
+        ).fetchall()
+        findings = [
+            dict(zip(("finding_idx", "biomarker", "calculation", "use_case",
+                      "physiological_interpretation", "evidence_quote"), r))
+            for r in rows
+        ]
+        try:
+            pf = await paper_fields(self.engine, paper, [c for c in cov.split("; ") if c])
+            ff = await finding_fields(self.engine, paper, findings) if findings else []
+        except DecisionError as e:
+            raise PipelinePausedError(f"Jev not reachable: {e}") from e
+        self.con.execute(
+            "UPDATE extract_papers SET paradigm = ?, paradigm_conf = ?, covariates_checked_p = ? "
+            "WHERE paper_id = ?",
+            [pf["paradigm"], pf["paradigm_conf"], pf["covariates_checked_p"], paper["paper_id"]],
+        )
+        for f, v in zip(findings, ff):
+            roles = [r for r, p in v["roles"].items() if p >= 0.5]
+            self.con.execute(
+                "UPDATE extract_findings SET signal_domain = ?, signal_domain_conf = ?, "
+                "condition_category = ?, condition_conf = ?, direction = ?, direction_conf = ?, "
+                "biomarker_role = ?, roles_json = ? WHERE paper_id = ? AND finding_idx = ?",
+                [v["signal_domain"], v["signal_domain_conf"], v["condition_category"],
+                 v["condition_conf"], v["direction"], v["direction_conf"], _join(roles),
+                 json.dumps(v["roles"]), paper["paper_id"], f["finding_idx"]],
+            )
+        set_status(self.con, paper["paper_id"], "jev_fields", "done")
+
+    async def _process(self, paper: dict[str, Any]) -> bool:
+        """Run the missing steps of one paper; False if Claude failed for it."""
+        done = done_steps(self.con, paper["paper_id"])
+        if "access" not in done:
+            self._step_access(paper)
+        if "claude" not in done:
+            try:
+                self._step_claude(paper)
+            except ClaudeError:
+                return False
+        if "jev_fields" not in done:
+            await self._step_jev_fields(paper)
+        return True
+
+    # ---------- run ----------
+
+    async def run(self, limit: int, seed: int, retry_errors: bool = False) -> RunResult:
+        result = RunResult()
+        try:
+            result.duplicates_skipped = self.prepare(seed)
+            selected_ids = [
+                r[0] for r in self.con.execute(
+                    "SELECT paper_id FROM extract_papers WHERE selected"
+                ).fetchall()
+            ]
+            matched, unmatched = fulltext.scan_pdf_folder(
+                self.con, self.pdf_dir, selected_ids or ["-"]
+            )
+            if matched:
+                self.echo(f"{matched} new PDF(s) matched; these papers are re-extracted.")
+                for (pid,) in self.con.execute(
+                    "SELECT DISTINCT paper_id FROM extract_pdfs WHERE paper_id IS NOT NULL"
+                ).fetchall():
+                    basis = self.con.execute(
+                        "SELECT analysis_basis FROM extract_papers WHERE paper_id = ?", [pid]
+                    ).fetchone()
+                    if basis and basis[0] != "fulltext (PDF)":
+                        reset_steps(self.con, pid, ("claude", "jev_fields"))
+            if unmatched:
+                self.echo(f"{len(unmatched)} PDF(s) could not be matched: "
+                          + ", ".join(p.name for p in unmatched[:10]))
+
+            result.triaged = await self._triage_until(limit)
+
+            if retry_errors:
+                self.con.execute("DELETE FROM extract_jobs WHERE status = 'error'")
+            todo = [
+                r[0] for r in self.con.execute(
+                    """
+                    SELECT e.paper_id FROM extract_papers e WHERE e.selected
+                    AND (SELECT COUNT(*) FROM extract_jobs j WHERE j.paper_id = e.paper_id
+                         AND j.status = 'done' AND j.step IN ('access', 'claude', 'jev_fields')) < 3
+                    AND NOT EXISTS (SELECT 1 FROM extract_jobs j WHERE j.paper_id = e.paper_id
+                         AND j.step = 'claude' AND j.status = 'error')
+                    ORDER BY e.sample_rank
+                    """
+                ).fetchall()
+            ]
+            result.selected = self._selected_count()
+            for i, paper in enumerate(self._papers(todo), 1):
+                self._check_stop()
+                self.echo(f"[{i}/{len(todo)}] {paper['paper_id']}  {paper['title'][:80]}")
+                if await self._process(paper):
+                    result.completed += 1
+                else:
+                    result.errors.append(paper["paper_id"])
+                self._progress(stage="extract", current=paper["paper_id"],
+                               position=f"{i}/{len(todo)}")
+        except PipelinePausedError as e:
+            result.paused, result.reset = e.reason, e.reset
+        finally:
+            self.control.write_progress(
+                running=False, paused=result.paused, reset=result.reset,
+                selected=self._selected_count(), completed_this_run=result.completed,
+                errors=result.errors,
+            )
+        return result
+
+
+def run_pipeline(pipeline: ExtractionPipeline, limit: int, seed: int,
+                 retry_errors: bool = False) -> RunResult:
+    return asyncio.run(pipeline.run(limit, seed, retry_errors))

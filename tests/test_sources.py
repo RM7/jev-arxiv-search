@@ -201,7 +201,11 @@ class TestEuropePMC:
         }
 
         def handler(request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, text=json.dumps(pages[request.url.params["cursorMark"]]))
+            assert request.method == "POST"
+            assert request.url.path.endswith("/searchPOST")
+            form = parse_qs(request.content.decode())
+            assert form["query"] == ["q"]
+            return httpx.Response(200, text=json.dumps(pages[form["cursorMark"][0]]))
 
         src = EuropePMCSource(_transport=httpx.MockTransport(handler), _sleep=lambda s: None)
         progress: list[tuple[int, int]] = []

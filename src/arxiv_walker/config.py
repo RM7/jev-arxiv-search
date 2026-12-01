@@ -38,6 +38,26 @@ class SearchConfig(BaseModel):
     extra_lexical_branch: bool = True
 
 
+class ExtractConfig(BaseModel):
+    # Collections whose papers are analyzed by `arxiv-walker extract`.
+    collections: list[str] = Field(
+        default_factory=lambda: ["eeg_biomarker_pubmed", "eeg_biomarker_europepmc"]
+    )
+    # Claude Code CLI, run headless with the user's own Claude login (no API key).
+    claude_bin: str = "claude"
+    claude_model: str = "sonnet"
+    claude_timeout_sec: int = 600
+    # Jev triage: papers with p(relevant) >= threshold are extracted.
+    triage_threshold: float = 0.5
+    triage_chunk_size: int = 10
+    # Characters of full text passed to Claude (methods, results, discussion).
+    max_fulltext_chars: int = 60000
+    # EZB library ids used for the licence check, with the label shown in the export.
+    libraries: dict[str, str] = Field(
+        default_factory=lambda: {"FHHN": "licensed HHN", "UBHE": "licensed UB Heidelberg"}
+    )
+
+
 class Settings(BaseSettings):
     model_config = {"env_prefix": "ARXIV_WALKER_", "env_nested_delimiter": "__"}
 
@@ -46,6 +66,7 @@ class Settings(BaseSettings):
     decision: DecisionConfig = Field(default_factory=DecisionConfig)
     search: SearchConfig = Field(default_factory=SearchConfig)
     ingest: IngestConfig = Field(default_factory=IngestConfig)
+    extract: ExtractConfig = Field(default_factory=ExtractConfig)
 
     @classmethod
     def settings_customise_sources(

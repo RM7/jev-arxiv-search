@@ -91,7 +91,40 @@ uv run arxiv-walker prune                         # drop removed entries and orp
 
 Duplicates are merged across all collections by PMID, DOI, PMCID, arXiv id and – as a fallback – normalized title (min. 20 characters, publication years at most 1 apart). When a preprint and its published version meet, the published title, abstract and journal are shown. Every fetch is logged in the `fetch_log` table (query, date, hits) for reproducibility.
 
-PubMed allows 3 requests/s, or 10/s with a free `NCBI_API_KEY` in `.env`. Queries with more than 9,999 hits are split by publication date automatically. New databases are added as a module in `src/arxiv_walker/sources/` implementing `SourceAdapter` and registered in `sources/registry.py`.
+Other collection lists can live in their own file, e.g. `config/searches_eeg_biomarker.yaml` (one EEG biomarker search string per database). Select one with `ARXIV_WALKER_SEARCHES_FILE` (shell or `.env`):
+
+```bash
+export ARXIV_WALKER_SEARCHES_FILE=config/searches_eeg_biomarker.yaml
+uv run arxiv-walker fetch --all --count-only
+uv run arxiv-walker fetch --all
+uv run arxiv-walker search "..."
+```
+
+`search`, `lists` and `prune` always use the active file. `prune` removes every collection that is not listed in it, so keep the `arxiv` entry (with `enabled: false` if unused) in every file.
+
+PubMed allows 3 requests/s, or 10/s with a free `NCBI_API_KEY` in `.env`. Europe PMC is queried via `searchPOST`, so long search strings do not hit the URL length limit. Queries with more than 9,999 hits are split by publication date automatically. New databases are added as a module in `src/arxiv_walker/sources/` implementing `SourceAdapter` and registered in `sources/registry.py`.
+
+### Biomarker extraction
+
+`arxiv-walker extract` analyzes the papers of the collections in `extract.collections` (default: `eeg_biomarker_pubmed`, `eeg_biomarker_europepmc`) and stores one row per biomarker and paper in DuckDB, exportable to Excel. Jev fills the categorical fields, Claude the content fields. Claude runs through the **Claude Code CLI with your own Claude login** (`claude -p`), so no Anthropic API key is needed; runs use the same quota as your normal Claude usage.
+
+Steps per paper, each saved immediately: **triage** (Jev: relevant EEG biomarker paper? review?) → **access** (open access via Europe PMC/Unpaywall, otherwise licence check of HHN and UB Heidelberg via the EZB) → **claude** (biomarkers, calculation, interpretation, processes, symptoms, evidence quote, covariates) → **jev_fields** (paradigm, covariates checked, signal domain, condition, role, direction). Each paper is analyzed once: papers found by several sources share one id, and remaining duplicates (same DOI or same title and year) are skipped and linked to the analyzed paper.
+
+```bash
+uv run arxiv-walker extract run --limit 50        # pilot: 50 relevant papers (cumulative; 0 = all)
+uv run arxiv-walker extract pause                 # from a second terminal; or Ctrl+C
+uv run arxiv-walker extract status
+uv run arxiv-walker extract run                   # continue where it stopped
+uv run arxiv-walker extract export --xlsx biomarkers.xlsx
+uv run arxiv-walker extract import --xlsx biomarkers.xlsx   # take over verified, notes, projects
+uv run arxiv-walker extract vocabulary            # canonical names + process hierarchy (Claude)
+uv run arxiv-walker extract todo-pdfs --out pdfs_todo.csv
+```
+
+- **Pause/resume**: Ctrl+C or `extract pause` stops after the current paper. When Claude reports that the usage limit is reached, the run pauses by itself and prints the reset time; start it again with `extract run`, or use `--wait-for-reset` to let it wait and continue. Failed papers are retried with `--retry-errors`.
+- **Full text**: open-access full text is used automatically (Europe PMC XML, open-access PDFs via Unpaywall; set `UNPAYWALL_EMAIL` in `.env` to enable Unpaywall). Licensed papers are not downloaded automatically: `todo-pdfs` lists them, you put the PDFs (any file name) into `<data_dir>/pdfs/`, and the next `extract run` matches them by DOI or title and re-extracts these papers. Earlier results are kept in `extract_findings_history`.
+- **Excel**: sheets *Biomarkers*, *Papers*, *Vocabulary*, *Process hierarchy*, *Projects*. `verified` starts as `no`; `projects` (your own projects that use a biomarker) lives in *Vocabulary*, with suggestions from the *Projects* sheet. Only `verified`, `notes`, `projects`, the project list and the higher-order processes are read back by `import`.
+- While `extract run` is active, other commands cannot open the database (DuckDB allows one writer); `status` then shows the progress file.
 
 ### Rerank a known set of IDs
 

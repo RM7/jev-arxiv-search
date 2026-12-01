@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 from collections import Counter
@@ -16,6 +17,12 @@ from dotenv import load_dotenv
 from arxiv_walker.config import Settings, load_settings, project_path
 from arxiv_walker.decision.base import DecisionEngine, DecisionError
 from arxiv_walker.decision.factory import make_decision_engine
+from arxiv_walker.extract.access import AccessChecker
+from arxiv_walker.extract.claude_cli import ClaudeCLI, ClaudeUnavailableError
+from arxiv_walker.extract.export import export_xlsx, import_xlsx
+from arxiv_walker.extract.jobs import STEPS, RunControl, create_extract_schema
+from arxiv_walker.extract.pipeline import ExtractionPipeline, run_pipeline
+from arxiv_walker.extract.vocabulary import build_process_hierarchy, build_vocabulary
 from arxiv_walker.index.fts import build_fts_index
 from arxiv_walker.index.metadata import MetadataStore
 from arxiv_walker.index.taxonomy import build_collection_subtree, build_tree
@@ -471,6 +478,255 @@ def prune(
         _sync_stats(settings, con)
     finally:
         con.close()
+
+
+extract_app = typer.Typer(
+    no_args_is_help=True,
+    help="Extract biomarkers from the collection papers (Jev + Claude Code).",
+)
+app.add_typer(extract_app, name="extract")
+
+
+def _extract_context(settings: Settings, data_dir: str | None) -> tuple[str, Path, RunControl]:
+    db_path = _db_path(settings, data_dir)
+    _require_db(db_path)
+    data = Path(db_path).parent
+    return db_path, data, RunControl(data / "extract_work")
+
+
+def _connect_or_explain(db_path: str, control: RunControl, read_only: bool = False):
+    try:
+        return connect(db_path, read_only=read_only)
+    except duckdb.IOException:
+        typer.echo(
+            "Error: the database is in use, probably by a running `arxiv-walker extract run` "
+            "(DuckDB allows one writer). Use `arxiv-walker extract status` or "
+            "`arxiv-walker extract pause`.",
+            err=True,
+        )
+        raise typer.Exit(1)
+
+
+@extract_app.command("run")
+def extract_run(
+    limit: int = typer.Option(50, "--limit", help="Relevant papers to extract in total (0 = all)"),
+    seed: int = typer.Option(1, "--seed", help="Seed of the random paper order"),
+    model: str | None = typer.Option(None, "--model", help="Claude model (opus, sonnet, haiku)"),
+    backend: str | None = typer.Option(None, "--backend", help="Jev backend (jev or mock)"),
+    retry_errors: bool = typer.Option(False, "--retry-errors", help="Retry failed papers"),
+    wait_for_reset: bool = typer.Option(
+        False, "--wait-for-reset", help="When the Claude quota is used up, wait and continue"
+    ),
+    data_dir: str | None = typer.Option(None, "--data-dir", help="Data directory"),
+) -> None:
+    """Run (or continue) the extraction; stop any time with Ctrl+C or `extract pause`."""
+    import signal
+
+    settings = load_settings()
+    db_path, data, control = _extract_context(settings, data_dir)
+    engine = _make_engine(settings, backend)
+    cfg = settings.extract
+    claude = ClaudeCLI(
+        control.work_dir, model=model or cfg.claude_model, claude_bin=cfg.claude_bin,
+        timeout_sec=cfg.claude_timeout_sec,
+    )
+    email = os.environ.get("UNPAYWALL_EMAIL") or os.environ.get("NCBI_EMAIL") or ""
+    if not email:
+        typer.echo("Note: UNPAYWALL_EMAIL is not set, the open-access check uses Europe PMC "
+                   "and the EZB only.", err=True)
+    access = AccessChecker(cfg.libraries, unpaywall_email=email)
+
+    def on_sigint(signum: int, frame: Any) -> None:
+        if control.interrupted:
+            raise KeyboardInterrupt
+        control.interrupted = True
+        typer.echo("\nPausing after the current paper (Ctrl+C again to abort now) ...")
+
+    signal.signal(signal.SIGINT, on_sigint)
+    control.clear_stop()
+
+    while True:
+        con = _connect_or_explain(db_path, control)
+        try:
+            pipeline = ExtractionPipeline(
+                con, settings, engine, claude, access, control, data, echo=typer.echo
+            )
+            result = run_pipeline(pipeline, limit, seed, retry_errors)
+        finally:
+            con.close()
+        retry_errors = False
+
+        typer.echo(
+            f"\nSelected (relevant) papers: {result.selected}; triaged this run: "
+            f"{result.triaged}; extracted this run: {result.completed}; "
+            f"duplicates skipped: {result.duplicates_skipped}"
+        )
+        if result.errors:
+            typer.echo(f"Failed: {', '.join(result.errors)} (retry with --retry-errors)")
+        if not result.paused:
+            typer.echo("Done. Export with `arxiv-walker extract export --xlsx <file>`.")
+            return
+        typer.echo(f"Paused: {result.paused}")
+        if result.reset:
+            typer.echo(f"Claude reports reset: {result.reset}")
+        quota = "usage limit" in result.paused.lower()
+        if not (wait_for_reset and quota) or control.should_stop():
+            control.clear_stop()
+            typer.echo("Resume with `arxiv-walker extract run`.")
+            return
+        wake = (claude.last_reset_epoch or time.time() + 1800) + 60
+        typer.echo(f"Waiting until {datetime.fromtimestamp(wake):%H:%M} ...")
+        while time.time() < wake and not control.should_stop():
+            time.sleep(30)
+
+
+@extract_app.command("pause")
+def extract_pause(
+    data_dir: str | None = typer.Option(None, "--data-dir", help="Data directory"),
+) -> None:
+    """Ask a running `extract run` to stop after the current paper."""
+    settings = load_settings()
+    _, _, control = _extract_context(settings, data_dir)
+    control.request_stop()
+    typer.echo("Stop requested; the run pauses after the current paper.")
+
+
+@extract_app.command("status")
+def extract_status(
+    data_dir: str | None = typer.Option(None, "--data-dir", help="Data directory"),
+) -> None:
+    """Progress per step, last pause and errors."""
+    settings = load_settings()
+    db_path, _, control = _extract_context(settings, data_dir)
+    progress = control.read_progress()
+    try:
+        con = connect(db_path, read_only=True)
+    except duckdb.IOException:
+        typer.echo("A run is active (database locked). Last progress:")
+        typer.echo(json.dumps(progress or {}, indent=2))
+        return
+    try:
+        create_ok = con.execute(
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'extract_jobs'"
+        ).fetchone()[0]
+        if not create_ok:
+            typer.echo("No extraction yet. Start with `arxiv-walker extract run`.")
+            return
+        papers = con.execute(
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE selected), "
+            "COUNT(*) FILTER (WHERE duplicate_of IS NOT NULL), "
+            "COUNT(*) FILTER (WHERE verified = 'yes') FROM extract_papers"
+        ).fetchone()
+        typer.echo(f"Candidate papers: {papers[0]}  selected (relevant): {papers[1]}  "
+                   f"duplicates skipped: {papers[2]}  verified: {papers[3]}")
+        for step in STEPS:
+            counts = dict(con.execute(
+                "SELECT status, COUNT(*) FROM extract_jobs WHERE step = ? GROUP BY 1", [step]
+            ).fetchall())
+            typer.echo(
+                f"  {step:11} done {counts.get('done', 0):6}  error {counts.get('error', 0):4}"
+            )
+        n_findings = con.execute("SELECT COUNT(*) FROM extract_findings").fetchone()[0]
+        typer.echo(f"Biomarker rows: {n_findings}")
+        for pid, msg in con.execute(
+            "SELECT paper_id, message FROM extract_jobs WHERE status = 'error' LIMIT 10"
+        ).fetchall():
+            typer.echo(f"  error {pid}: {msg[:150]}")
+    finally:
+        con.close()
+    if progress and progress.get("paused"):
+        typer.echo(f"Last pause ({progress.get('updated_at')}): {progress['paused']}"
+                   + (f" (reset {progress['reset']})" if progress.get("reset") else ""))
+
+
+@extract_app.command("todo-pdfs")
+def extract_todo_pdfs(
+    out: str = typer.Option("pdfs_todo.csv", "--out", help="CSV file to write"),
+    data_dir: str | None = typer.Option(None, "--data-dir", help="Data directory"),
+) -> None:
+    """List relevant licensed papers without full text, to download by hand."""
+    import csv
+
+    settings = load_settings()
+    db_path, data, control = _extract_context(settings, data_dir)
+    con = _connect_or_explain(db_path, control, read_only=True)
+    try:
+        rows = con.execute(
+            """
+            SELECT e.paper_id, p.doi, p.title, e.fulltext_access, e.access_url
+            FROM extract_papers e JOIN papers p USING (paper_id)
+            WHERE e.selected AND e.fulltext_access LIKE 'licensed%'
+              AND coalesce(e.analysis_basis, 'abstract') = 'abstract'
+              AND e.paper_id NOT IN (SELECT paper_id FROM extract_pdfs WHERE paper_id IS NOT NULL)
+            ORDER BY e.sample_rank
+            """
+        ).fetchall()
+    finally:
+        con.close()
+    with open(out, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["paper_id", "doi", "title", "fulltext_access", "link"])
+        w.writerows(rows)
+    typer.echo(f"{len(rows)} papers written to {out}. Put the PDFs into {data / 'pdfs'} "
+               "and run `arxiv-walker extract run` again.")
+
+
+@extract_app.command("export")
+def extract_export(
+    xlsx: str = typer.Option(..., "--xlsx", help="Excel file to write"),
+    data_dir: str | None = typer.Option(None, "--data-dir", help="Data directory"),
+) -> None:
+    """Write Biomarkers, Papers, Vocabulary, Process hierarchy and Projects to Excel."""
+    settings = load_settings()
+    db_path, _, control = _extract_context(settings, data_dir)
+    con = _connect_or_explain(db_path, control, read_only=True)
+    try:
+        counts = export_xlsx(con, Path(xlsx))
+    finally:
+        con.close()
+    typer.echo(f"Written {xlsx}: " + ", ".join(f"{k} {v}" for k, v in counts.items()))
+
+
+@extract_app.command("import")
+def extract_import(
+    xlsx: str = typer.Option(..., "--xlsx", help="Edited Excel file from `extract export`"),
+    data_dir: str | None = typer.Option(None, "--data-dir", help="Data directory"),
+) -> None:
+    """Take over verified, notes, projects and hierarchy corrections from Excel."""
+    settings = load_settings()
+    db_path, _, control = _extract_context(settings, data_dir)
+    con = _connect_or_explain(db_path, control)
+    try:
+        create_extract_schema(con)
+        counts = import_xlsx(con, Path(xlsx))
+    finally:
+        con.close()
+    typer.echo("Imported: " + ", ".join(f"{k} {v}" for k, v in counts.items()))
+
+
+@extract_app.command("vocabulary")
+def extract_vocabulary(
+    model: str | None = typer.Option(None, "--model", help="Claude model"),
+    data_dir: str | None = typer.Option(None, "--data-dir", help="Data directory"),
+) -> None:
+    """Build canonical biomarker names and the two-level process hierarchy (Claude)."""
+    settings = load_settings()
+    db_path, _, control = _extract_context(settings, data_dir)
+    cfg = settings.extract
+    claude = ClaudeCLI(control.work_dir, model=model or cfg.claude_model,
+                       claude_bin=cfg.claude_bin, timeout_sec=cfg.claude_timeout_sec)
+    con = _connect_or_explain(db_path, control)
+    try:
+        create_extract_schema(con)
+        try:
+            names = build_vocabulary(con, claude)
+            processes = build_process_hierarchy(con, claude)
+        except ClaudeUnavailableError as e:
+            typer.echo(f"Paused: {e}. Run the command again later; finished batches are kept.")
+            raise typer.Exit(1)
+    finally:
+        con.close()
+    typer.echo(f"Mapped {names} new biomarker names and {processes} new processes.")
 
 
 if __name__ == "__main__":

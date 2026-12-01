@@ -11,7 +11,8 @@ import httpx
 from arxiv_walker.ingest.normalize import collapse_ws
 from arxiv_walker.sources.base import HttpSource, ProgressCallback, SourceRecord
 
-SEARCH_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+# POST variant of /search: long queries exceed the URL limit of GET (HTTP 414).
+SEARCH_URL = "https://www.ebi.ac.uk/europepmc/webservices/rest/searchPOST"
 PAGE_SIZE = 1000
 
 
@@ -79,9 +80,9 @@ class EuropePMCSource(HttpSource):
 
     def _search(self, query: str, cursor: str, page_size: int, result_type: str) -> dict:
         response = self._request(
-            "GET",
+            "POST",
             SEARCH_URL,
-            params={
+            data={
                 "query": query,
                 "format": "json",
                 "resultType": result_type,
