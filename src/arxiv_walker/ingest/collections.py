@@ -216,6 +216,9 @@ def collection_stats(con: duckdb.DuckDBPyConnection) -> dict[str, dict[str, Any]
                COUNT(m.paper_id) FILTER (WHERE NOT EXISTS (
                    SELECT 1 FROM collection_members o
                    WHERE o.paper_id = m.paper_id AND o.collection_id <> m.collection_id
+                     -- Jev screenings are subsets of other collections, not new sources.
+                     AND o.collection_id NOT IN (
+                         SELECT collection_id FROM collections WHERE source = 'jev')
                )) AS uniq,
                COUNT(m.paper_id) FILTER (WHERE NOT coalesce(p.has_abstract, false))
                    AS no_abstract

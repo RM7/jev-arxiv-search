@@ -35,7 +35,11 @@ class ClaudeError(Exception):
 
 
 class ClaudeOutputError(ClaudeError):
-    pass
+    """Unusable answer; `raw` keeps it to see why (cut off, repeating, invalid JSON)."""
+
+    def __init__(self, message: str, raw: str = "") -> None:
+        super().__init__(message)
+        self.raw = raw
 
 
 class ClaudeUnavailableError(ClaudeError):
@@ -54,6 +58,14 @@ def load_prompt(name: str) -> str:
     return (PROMPT_DIR / name).read_text()
 
 
+LIST_FIRST_RE = re.compile(r"<!-- list-first -->\n(.*?)<!-- /list-first -->\n", re.S)
+
+
+def extraction_prompt(list_first: bool) -> str:
+    """The extraction prompt, with or without the part on listing the biomarkers first."""
+    return LIST_FIRST_RE.sub(r"\1" if list_first else "", load_prompt("extract_prompt_en.md"))
+
+
 def _reset_hint(text: str) -> str:
     """Reset time from a limit message, e.g. '...|1764003600' or 'resets 6pm'."""
     m = re.search(r"\|(\d{10})\b", text)
@@ -68,7 +80,28 @@ def _reset_epoch(text: str) -> float | None:
     return float(m.group(1)) if m else None
 
 
+def _parse_stream(stdout: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Result message and limit windows from `--output-format stream-json` output."""
+    out: dict[str, Any] = {}
+    limits: dict[str, Any] = {}
+    for line in stdout.splitlines():
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("type") == "result":
+            out = msg
+        elif msg.get("type") == "rate_limit_event":
+            limits.update((msg.get("rate_limit_info") or {}).get("unifiedWindows") or {})
+    return out, limits
+
+
 class ClaudeCLI:
+    # Claude finds fewer biomarkers when asked to list them first: it keeps the list short.
+    list_first = False
+
     def __init__(
         self,
         work_dir: Path,
@@ -82,6 +115,8 @@ class ClaudeCLI:
         self.timeout_sec = timeout_sec
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.last_reset_epoch: float | None = None
+        # Tokens, cost and plan utilization of every call, collected by `pop_calls`.
+        self.calls: list[dict[str, Any]] = []
 
     @property
     def version_tag(self) -> str:
@@ -90,7 +125,8 @@ class ClaudeCLI:
     def _run(self, system_prompt: str, user_text: str, schema: dict[str, Any]) -> dict[str, Any]:
         cmd = [
             self.claude_bin, "-p",
-            "--output-format", "json",
+            # stream-json also reports the utilization of the 5-hour and weekly limits.
+            "--output-format", "stream-json", "--verbose",
             "--json-schema", json.dumps(schema),
             "--model", self.model,
             "--tools", "",
@@ -112,10 +148,8 @@ class ClaudeCLI:
         except subprocess.TimeoutExpired as e:
             raise ClaudeError(f"claude timed out after {self.timeout_sec}s") from e
 
-        try:
-            out = json.loads(proc.stdout) if proc.stdout.strip() else {}
-        except json.JSONDecodeError:
-            out = {}
+        out, limits = _parse_stream(proc.stdout)
+        self._record(out, limits)
         message = " ".join(
             str(x) for x in (out.get("result"), out.get("api_error_status"), proc.stderr) if x
         ) or proc.stdout[:500]
@@ -144,6 +178,27 @@ class ClaudeCLI:
             except json.JSONDecodeError as e:
                 raise ClaudeOutputError("claude returned no structured output") from e
         return structured
+
+    def _record(self, out: dict[str, Any], limits: dict[str, Any]) -> None:
+        usage = out.get("usage") or {}
+        call = {
+            "model": ", ".join(out.get("modelUsage") or {}) or self.model,
+            "input_tokens": usage.get("input_tokens", 0),
+            "cache_creation_tokens": usage.get("cache_creation_input_tokens", 0),
+            "cache_read_tokens": usage.get("cache_read_input_tokens", 0),
+            "output_tokens": usage.get("output_tokens", 0),
+            "cost_usd": out.get("total_cost_usd", 0.0),
+            "duration_ms": out.get("duration_ms", 0),
+        }
+        for window in ("five_hour", "seven_day"):
+            info = limits.get(window) or {}
+            call[f"{window}_util"] = info.get("utilization")
+            call[f"{window}_resets"] = info.get("resetsAt")
+        self.calls.append(call)
+
+    def pop_calls(self) -> list[dict[str, Any]]:
+        calls, self.calls = self.calls, []
+        return calls
 
     def ask(
         self, system_prompt: str, user_text: str, model_cls: type[M], schema: dict[str, Any],

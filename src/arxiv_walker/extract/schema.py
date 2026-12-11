@@ -8,13 +8,37 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 # Bump when the prompt or schema changes; results keep the version they were made with.
-PROMPT_VERSION = "v1"
+PROMPT_VERSION = "v3.7"
 
 Provenance = Literal["stated in paper", "inferred", "not applicable"]
 
 
 class BiomarkerFinding(BaseModel):
-    biomarker: str = Field(description="Name of the biomarker as used in the paper.")
+    # First in the schema: a local model writes the fields in this order, so it settles on
+    # one band and region before naming the entry (otherwise it merges bands into one entry).
+    band_or_component: str = Field(
+        description=(
+            "Exactly one frequency band (e.g. 'alpha', 'theta', '4 Hz') or ERP component "
+            "(e.g. 'P300') this entry is about; never several. '-' if the measure is not tied "
+            "to one band or component (e.g. sample entropy of the broadband signal)."
+        )
+    )
+    region: str = Field(
+        description=(
+            "The brain region this entry's result refers to, followed by the electrodes the "
+            "paper names (e.g. 'frontal (F3, F4)', 'parietal (Pz)', 'whole scalp'). One entry "
+            "per region, not per electrode. '-' if the paper reports no region or electrodes."
+        )
+    )
+    biomarker: str = Field(description=(
+        "The measure as the paper names it, short (e.g. 'energy', 'alpha asymmetry', "
+        "'P300 amplitude'). Without region, condition, what it is computed on, population, "
+        "comparison or result: these have their own fields."))
+    computed_on: str = Field(description=(
+        "What the measure is computed on when that is not the EEG signal itself, e.g. "
+        "'coherence adjacency matrix', 'IMF components', 'multiscale entropy curve', "
+        "'Poincaré plot'. '-' if it is computed directly on the EEG signal (e.g. theta power, "
+        "P300 amplitude)."))
     aliases: list[str] = Field(
         description="Other names and abbreviations of this biomarker used in the paper."
     )
@@ -66,9 +90,57 @@ class BiomarkerFinding(BaseModel):
     )
     associated_symptoms_provenance: Provenance
     evidence_quote: str = Field(
-        description="Verbatim sentence from the text that supports this biomarker entry."
+        description=("Verbatim sentence from the text that supports this biomarker entry, "
+                     "copied character for character including punctuation.")
+    )
+    # Last in the schema: right before the name, it made a local model shorten the names
+    # ("energy" instead of "energy of the adjacency matrix").
+    condition: str = Field(
+        description=(
+            "The condition, task, state or sleep stage this entry's result refers to, as the "
+            "paper states it (e.g. 'eyes-closed rest', 'N3 sleep', 'oddball task'). '-' if the "
+            "paper names none."
+        )
     )
     confidence: Literal["high", "medium", "low"]
+
+
+BAND_NAMES = ("delta", "theta", "alpha", "beta", "gamma", "sigma", "mu", "spindle", "smr")
+
+
+def _given(value: str | None) -> str:
+    value = (value or "").strip()
+    return "" if value == "-" else value
+
+
+def display_name(finding: dict[str, Any]) -> str:
+    """A readable name built from the short name and the fields around it.
+
+    E.g. "alpha energy of coherence adjacency matrix [whole scalp; eyes-closed rest]".
+    The band is put in front only if the name does not already hold a band or it.
+    """
+    name = _given(finding.get("biomarker"))
+    band = _given(finding.get("band_or_component"))
+    lower = name.lower()
+    if band and band.lower() not in lower and not any(b in lower for b in BAND_NAMES):
+        name = f"{band} {name}"
+    basis = _given(finding.get("computed_on"))
+    if basis and basis.lower() not in lower:
+        name = f"{name} of {basis}"
+    where = [v for v in (_given(finding.get("region")), _given(finding.get("condition"))) if v]
+    return f"{name} [{'; '.join(where)}]" if where else name
+
+
+def unique_findings(findings: list[BiomarkerFinding]) -> list[BiomarkerFinding]:
+    """Findings without exact repeats; a local model sometimes writes an entry twice."""
+    seen: set[str] = set()
+    out = []
+    for f in findings:
+        key = f.model_dump_json()
+        if key not in seen:
+            seen.add(key)
+            out.append(f)
+    return out
 
 
 class PaperExtraction(BaseModel):
@@ -78,11 +150,28 @@ class PaperExtraction(BaseModel):
             "(e.g. 'age', 'sex', 'medication', 'education', 'IQ'). Empty if none mentioned."
         )
     )
+    # Right before the entries: listing them first keeps a local model from closing the
+    # list after the first entry, and lets the code check that each item got its entry.
+    # Only in the schema of backends with `list_first` (see `json_schema`).
+    found_biomarkers: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Every entry you will create in `biomarkers`, one short label each, with band, "
+            "region and condition where they apply (e.g. 'relative delta power', "
+            "'AvgEnt, left frontal', 'spindle density, NREM sleep'). Empty if none."
+        )
+    )
     biomarkers: list[BiomarkerFinding]
 
 
-def json_schema() -> dict[str, Any]:
-    return inline_schema(PaperExtraction)
+def json_schema(list_first: bool = False) -> dict[str, Any]:
+    """The extraction schema; `found_biomarkers` only for a model that lists first."""
+    schema = inline_schema(PaperExtraction)
+    if list_first:
+        schema["required"] = [*schema["required"], "found_biomarkers"]
+    else:
+        del schema["properties"]["found_biomarkers"]
+    return schema
 
 
 def inline_schema(model: type[BaseModel]) -> dict[str, Any]:

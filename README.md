@@ -104,6 +104,40 @@ uv run arxiv-walker search "..."
 
 PubMed allows 3 requests/s, or 10/s with a free `NCBI_API_KEY` in `.env`. Europe PMC is queried via `searchPOST`, so long search strings do not hit the URL length limit. Queries with more than 9,999 hits are split by publication date automatically. New databases are added as a module in `src/arxiv_walker/sources/` implementing `SourceAdapter` and registered in `sources/registry.py`.
 
+### Jev screening (collections selected by Jev)
+
+An entry with `source: jev` is not a database search: Jev screens every paper of its `from` collections and the papers that match its `rule` become a new collection. Unlike `search`, nothing is pruned: there is no tree and no BM25 cutoff, so no paper is skipped. Per paper Jev answers seven yes/no questions (EEG-derived marker, mainly ERPs, mainly sleep EEG, other EEG measures, invasive/animal, neurological patients only, review). All probabilities are stored in `screen_results`, so a changed rule is applied without new Jev calls.
+
+```bash
+uv run arxiv-walker screen run --limit 1000     # random sample first (cumulative; 0 = all)
+uv run arxiv-walker screen stats --xlsx check.xlsx   # outcomes, extrapolation, papers to check by hand
+uv run arxiv-walker screen rebuild              # apply an edited `rule` without Jev calls
+uv run arxiv-walker screen run                  # screen the rest; Ctrl+C or `screen pause` stops
+```
+
+Inclusion needs only a low probability (`eeg_marker_min`); exclusions apply from `exclude_min` on. ERP or sleep papers that also analyse other EEG measures stay. To extract from the screened collection, set `ARXIV_WALKER_EXTRACT__COLLECTIONS='["eeg_biomarker_jev"]'`.
+
+### Full-text check
+
+`fulltext check` records for every paper of a collection whether its full text can be fetched automatically, and otherwise whether HHN or UB Heidelberg license the journal (EZB). Europe PMC is asked in batches of 200 papers (open-access XML and PDF links); Unpaywall (`UNPAYWALL_EMAIL` in `.env`) and the EZB run per paper, in parallel, only for papers Europe PMC has no full text for. Results are stored in `paper_access` and reused by `extract run`.
+
+```bash
+uv run arxiv-walker fulltext check --collection eeg_biomarker_jev --limit 500   # sample
+uv run arxiv-walker fulltext check --collection eeg_biomarker_jev               # all (resumable)
+uv run arxiv-walker fulltext stats --collection eeg_biomarker_jev
+```
+
+`fulltext fetch` downloads these full texts ahead of the extraction: Europe PMC XML (gzip, in `<data_dir>/fulltext_xml/`) and open-access PDFs (`<data_dir>/pdfs/oa/`). File names come from PMCID and paper id, so the folders can be copied to another machine. `extract run` and `extract compare` then read the files instead of waiting for Europe PMC (15–20 s per XML). `fulltext stats` shows the text lengths and how many papers fit into each Ollama context.
+
+```bash
+uv run arxiv-walker fulltext fetch --limit 1000                 # random sample (cumulative)
+uv run arxiv-walker fulltext fetch --paper-id pmid:123 --paper-id pmid:456
+uv run arxiv-walker fulltext fetch --ids-file ids.txt           # one paper id per line
+uv run arxiv-walker fulltext fetch                              # all (resumable; --retry-failed)
+```
+
+Routes: `pmc_xml` and `oa_pdf` count as full text; `oa_landing_only` (open access without a direct link) and `none` do not. With `require_open_access: true` in the rule of the jev entry, `screen rebuild` keeps only papers with a full text. Licensed papers are never downloaded automatically.
+
 ### Biomarker extraction
 
 `arxiv-walker extract` analyzes the papers of the collections in `extract.collections` (default: `eeg_biomarker_pubmed`, `eeg_biomarker_europepmc`) and stores one row per biomarker and paper in DuckDB, exportable to Excel. Jev fills the categorical fields, Claude the content fields. Claude runs through the **Claude Code CLI with your own Claude login** (`claude -p`), so no Anthropic API key is needed; runs use the same quota as your normal Claude usage.
@@ -115,15 +149,17 @@ uv run arxiv-walker extract run --limit 50        # pilot: 50 relevant papers (c
 uv run arxiv-walker extract pause                 # from a second terminal; or Ctrl+C
 uv run arxiv-walker extract status
 uv run arxiv-walker extract run                   # continue where it stopped
-uv run arxiv-walker extract export --xlsx biomarkers.xlsx
+uv run arxiv-walker extract export --xlsx biomarkers.xlsx   # builds vocabulary + hierarchy first
 uv run arxiv-walker extract import --xlsx biomarkers.xlsx   # take over verified, notes, projects
-uv run arxiv-walker extract vocabulary            # canonical names + process hierarchy (Claude)
+uv run arxiv-walker extract vocabulary            # only canonical names + process hierarchy (Claude)
 uv run arxiv-walker extract todo-pdfs --out pdfs_todo.csv
 ```
 
 - **Pause/resume**: Ctrl+C or `extract pause` stops after the current paper. When Claude reports that the usage limit is reached, the run pauses by itself and prints the reset time; start it again with `extract run`, or use `--wait-for-reset` to let it wait and continue. Failed papers are retried with `--retry-errors`.
 - **Full text**: open-access full text is used automatically (Europe PMC XML, open-access PDFs via Unpaywall; set `UNPAYWALL_EMAIL` in `.env` to enable Unpaywall). Licensed papers are not downloaded automatically: `todo-pdfs` lists them, you put the PDFs (any file name) into `<data_dir>/pdfs/`, and the next `extract run` matches them by DOI or title and re-extracts these papers. Earlier results are kept in `extract_findings_history`.
-- **Excel**: sheets *Biomarkers*, *Papers*, *Vocabulary*, *Process hierarchy*, *Projects*. `verified` starts as `no`; `projects` (your own projects that use a biomarker) lives in *Vocabulary*, with suggestions from the *Projects* sheet. Only `verified`, `notes`, `projects`, the project list and the higher-order processes are read back by `import`.
+- **Excel**: `export` first builds the canonical biomarker names and the two-level process hierarchy with Claude (only names not mapped yet, so repeated exports are fast; `--no-vocabulary` skips it). If Claude's usage limit is reached, the file is still written with the vocabulary built so far. Sheets *Biomarkers*, *Papers*, *Vocabulary*, *Process hierarchy*, *Projects*. `verified` starts as `no`; `projects` (your own projects that use a biomarker) lives in *Vocabulary*, with suggestions from the *Projects* sheet. Only `verified`, `notes`, `projects`, the project list and the higher-order processes are read back by `import`.
+- **Full text is never cut**: the model gets title, abstract and the whole article (Europe PMC XML: introduction to conclusion with tables and figure captions; PDF: all text before the reference list). A text longer than `extract.max_fulltext_chars` (400,000) is an error, not shortened; `text_chars` in the export shows the length.
+- **Local model (Ollama)**: `extract run --extractor ollama` (or `extract.extractor: ollama`) uses a model served by Ollama instead of Claude, at `extract.ollama_url` (e.g. `ARXIV_WALKER_EXTRACT__OLLAMA_URL=http://100.x.y.z:11434` for a PC reachable via Tailscale). Same prompt and JSON schema; 48k context, thinking off, temperature 0 with a fixed seed (reproducible). A text that would not fit into the context is an error instead of being cut silently. `extract compare --xlsx compare.xlsx` extracts the Claude-extracted papers again with the local model (separate tables, Claude results stay) and writes both side by side, with matched and missed biomarkers and whether each evidence quote occurs verbatim in the text. `extract usage` shows time and tokens.
 - While `extract run` is active, other commands cannot open the database (DuckDB allows one writer); `status` then shows the progress file.
 
 ### Rerank a known set of IDs

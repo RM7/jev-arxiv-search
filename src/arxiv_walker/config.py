@@ -47,11 +47,24 @@ class ExtractConfig(BaseModel):
     claude_bin: str = "claude"
     claude_model: str = "sonnet"
     claude_timeout_sec: int = 600
+    # Extraction model: "claude" (Claude Code CLI) or "ollama" (local model, e.g. via Tailscale).
+    extractor: str = "claude"
+    ollama_url: str = "http://localhost:11434"
+    ollama_model: str = "gemma4:26b"
+    # Context must hold prompt, schema, full text and answer; a paper that does not fit is
+    # an error ("needs num_ctx ..."), to be run again with a larger --num-ctx.
+    ollama_num_ctx: int = 49152
+    ollama_num_predict: int = 8192
+    # Temperature 0 and a fixed seed: the same text gives the same extraction.
+    ollama_temperature: float = 0.0
+    ollama_seed: int = 42
+    ollama_think: bool = False
     # Jev triage: papers with p(relevant) >= threshold are extracted.
     triage_threshold: float = 0.5
     triage_chunk_size: int = 10
-    # Characters of full text passed to Claude (methods, results, discussion).
-    max_fulltext_chars: int = 60000
+    # Longest full text an extraction model gets (~110k tokens; fits Claude's 200k-token
+    # context with prompt and answer). Texts are never cut: a longer one is an error.
+    max_fulltext_chars: int = 400_000
     # EZB library ids used for the licence check, with the label shown in the export.
     libraries: dict[str, str] = Field(
         default_factory=lambda: {"FHHN": "licensed HHN", "UBHE": "licensed UB Heidelberg"}

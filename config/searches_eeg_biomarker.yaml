@@ -194,3 +194,50 @@ searches:
     duplicates: 46301
     no_abstract: 759
     fetched_at: 2026-11-17 17:33
+
+  # Not a database search: Jev screens every paper of the `from` collections
+  # (`arxiv-walker screen run --name eeg_biomarker_jev`) and keeps those that match `rule`.
+  # Mainly excludes papers whose EEG analysis is only ERPs or only sleep EEG; mixed studies stay.
+  # Change the rule and apply it without new Jev calls: `arxiv-walker screen rebuild`.
+  - name: eeg_biomarker_jev
+    source: jev
+    from: [eeg_biomarker_pubmed, eeg_biomarker_europepmc]
+    enabled: false
+    rule:
+      eeg_marker_min: 0.3       # include from this p(EEG-derived marker) on
+      exclude_min: 0.7          # exclusions (ERP, sleep, invasive/animal) only from this p on
+      other_measures_min: 0.5   # ERP/sleep papers that also analyse other EEG measures stay
+      exclude_neuro_only: false # true: drop studies of neurological patients only
+      exclude_reviews: false    # true: drop reviews and meta-analyses
+      require_open_access: true # true: only papers with a full text fetched automatically
+                                 # (PMC XML or open-access PDF; run `fulltext check` first)
+    hits: 54657
+    counted_at: 2026-12-02 12:42
+    papers: 13442
+    unique: 0
+    duplicates: 13442
+    no_abstract: 24
+    fetched_at: 2026-12-02 12:42
+
+  # Like eeg_biomarker_jev, but without studies of neurological patients only.
+  # Reuses the stored Jev answers of eeg_biomarker_jev (no new Jev calls):
+  # `arxiv-walker screen rebuild --name eeg_biomarker_jev_noneuro`.
+  - name: eeg_biomarker_jev_noneuro
+    source: jev
+    from: [eeg_biomarker_pubmed, eeg_biomarker_europepmc]
+    answers_from: eeg_biomarker_jev
+    enabled: false
+    rule:
+      eeg_marker_min: 0.3
+      exclude_min: 0.7          # also the threshold for p(neurological only)
+      other_measures_min: 0.5
+      exclude_neuro_only: true  # drop studies of neurological patients only
+      exclude_reviews: false
+      require_open_access: true
+    hits: 54657
+    counted_at: 2026-12-02 15:40
+    papers: 12015
+    unique: 0
+    duplicates: 12015
+    no_abstract: 24
+    fetched_at: 2026-12-02 15:40

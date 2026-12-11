@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import logging
 import re
+import unicodedata
 import xml.etree.ElementTree as ET
+from difflib import SequenceMatcher
 from pathlib import Path
 
 import duckdb
@@ -13,13 +15,219 @@ from arxiv_walker.ingest.normalize import collapse_ws, normalize_doi, title_key
 
 logger = logging.getLogger(__name__)
 
-SECTION_RE = re.compile(r"method|material|result|discussion|finding|conclusion", re.I)
 DOI_RE = re.compile(r"\b(10\.\d{4,9}/[^\s\"<>]+)", re.I)
 REFERENCES_RE = re.compile(r"\n\s*(references|bibliography|literature cited)\s*\n", re.I)
 
 
-def jats_sections(xml_text: str, max_chars: int) -> str:
-    """Methods, results and discussion of a JATS article as plain text."""
+def compose_text(title: str, abstract: str | None, body: str = "", label: str = "") -> str:
+    """The text an extraction model gets: title, abstract and (if any) the full text."""
+    header = f"# Title\n{title}\n\n# Abstract\n{abstract or '(none)'}"
+    return f"{header}\n\n# {label}\n{body}" if body else header
+
+
+WORD_RE = re.compile(r"\w+")
+# Ways a model marks an omission inside a quote.
+ELLIPSIS_RE = re.compile(r"\s*(?:\.\.\.|\u2026|\[\.\.\.\]|\[\u2026\])\s*")
+
+
+def _word_key(word: str) -> str:
+    return unicodedata.normalize("NFKC", word).casefold()
+
+
+LATEX_SYMBOLS = {
+    "alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ", "epsilon": "ε", "varepsilon": "ε",
+    "zeta": "ζ", "eta": "η", "theta": "θ", "kappa": "κ", "lambda": "λ", "mu": "μ", "nu": "ν",
+    "xi": "ξ", "pi": "π", "rho": "ρ", "sigma": "σ", "tau": "τ", "phi": "φ", "varphi": "φ",
+    "chi": "χ", "psi": "ψ", "omega": "ω", "Gamma": "Γ", "Delta": "Δ", "Theta": "Θ",
+    "Lambda": "Λ", "Sigma": "Σ", "Phi": "Φ", "Psi": "Ψ", "Omega": "Ω",
+    "times": "×", "pm": "±", "leq": "≤", "geq": "≥", "le": "≤", "ge": "≥", "sim": "~",
+}
+LATEX_RE = re.compile(r"\\([A-Za-z]+)")
+# "\beta" or "\theta" written into JSON without escaping arrive as a control character.
+JSON_ESCAPE_RE = re.compile(r"\x08|\x0c|\t(?=heta|au)|\r(?=ho)|\n(?=u\b)")
+JSON_ESCAPES = {"\x08": "\\b", "\x0c": "\\f", "\t": "\\t", "\r": "\\r", "\n": "\\n"}
+
+
+def _plain_symbols(quote: str) -> str:
+    """Undo the LaTeX a model writes for symbols: "$\\theta$" -> "θ", "_{x}" -> " x"."""
+    quote = JSON_ESCAPE_RE.sub(lambda m: JSON_ESCAPES[m.group()], quote)
+    quote = LATEX_RE.sub(lambda m: LATEX_SYMBOLS.get(m.group(1), m.group(0)), quote)
+    return re.sub(r"[$_^{}]", " ", quote)
+
+
+def _match_end(keys: list[str], start: int, target: list[str]) -> int | None:
+    """Index of the last text word if `target` starts at `start`, else None.
+
+    Number-only words in the text may be skipped inside the passage: PDFs of
+    preprints carry line numbers in the middle of sentences.
+    """
+    i = start
+    for k, word in enumerate(target):
+        while i < len(keys) and keys[i] != word:
+            if k == 0 or not keys[i].isdigit():
+                return None
+            i += 1
+        if i == len(keys):
+            return None
+        i += 1
+    return i - 1
+
+
+def locate_quote(quote: str | None, text: str) -> str | None:
+    """The passage of `text` a model's quote stands for, copied from the text itself.
+
+    Words must match in order; case, spaces and punctuation may differ (models add
+    commas or change quote marks), symbols may be written as LaTeX, and line numbers
+    of the text are skipped. Parts around '...' are located one after the other and
+    joined with ' ... '. None if a part is not in the text.
+    """
+    parts = [p for p in ELLIPSIS_RE.split(_plain_symbols(quote or "")) if WORD_RE.search(p)]
+    if not parts:
+        return None
+    words = list(WORD_RE.finditer(text))
+    keys = [_word_key(m.group()) for m in words]
+    found, start_at = [], 0
+    for part in parts:
+        target = [_word_key(w) for w in WORD_RE.findall(part)]
+        hit = end = None
+        for i in range(start_at, len(keys)):
+            if keys[i] == target[0] and (end := _match_end(keys, i, target)) is not None:
+                hit = i
+                break
+        if hit is None or end is None:
+            return None
+        found.append(text[words[hit].start():words[end].end()])
+        start_at = end + 1
+    return " ... ".join(found)
+
+
+# Share of a quote's words a repaired passage must contain, in order.
+REPAIR_MIN = 0.8
+
+
+def _best_span(keys: list[str], target: list[str], start_at: int) -> tuple[int, int, int] | None:
+    """(first, last, matched words) of the text stretch sharing most words with `target`."""
+    anchor = SequenceMatcher(None, keys, target, autojunk=False).find_longest_match(
+        start_at, len(keys), 0, len(target))
+    if anchor.size == 0:
+        return None
+    # Room around the anchor for the words before and after it, plus some changed ones.
+    lo = max(start_at, anchor.a - anchor.b - len(target) // 2)
+    hi = min(len(keys), anchor.a + len(target) - anchor.b + len(target) // 2)
+    blocks = [b for b in SequenceMatcher(None, keys[lo:hi], target, autojunk=False)
+              .get_matching_blocks() if b.size]
+    # A single common word ("the", "of") far off at either end is not part of the passage.
+    while len(blocks) > 1 and blocks[0].size == 1 and blocks[1].a - blocks[0].a > 3:
+        blocks.pop(0)
+    while len(blocks) > 1 and blocks[-1].size == 1 and blocks[-1].a - blocks[-2].a - \
+            blocks[-2].size > 2:
+        blocks.pop()
+    return (lo + blocks[0].a, lo + blocks[-1].a + blocks[-1].size - 1,
+            sum(b.size for b in blocks))
+
+
+def repair_quote(quote: str | None, text: str) -> str | None:
+    """The passage of `text` a slightly altered quote stands for, copied from the text.
+
+    For quotes `locate_quote` does not find: a changed or garbled word, a rewritten
+    formula, a table row in another order. Each part around '...' is matched to the
+    stretch of text sharing the most words with it, in order; together they must hold
+    at least REPAIR_MIN of the quote's words. None otherwise.
+    """
+    parts = [p for p in ELLIPSIS_RE.split(_plain_symbols(quote or "")) if WORD_RE.search(p)]
+    if not parts:
+        return None
+    words = list(WORD_RE.finditer(text))
+    keys = [_word_key(m.group()) for m in words]
+    found, start_at, matched, total = [], 0, 0, 0
+    for part in parts:
+        target = [_word_key(w) for w in WORD_RE.findall(part)]
+        span = _best_span(keys, target, start_at)
+        if span is None:
+            return None
+        first, last, n = span
+        matched += n
+        total += len(target)
+        found.append(text[words[first].start():words[last].end()])
+        start_at = last + 1
+    return " ... ".join(found) if matched >= REPAIR_MIN * total else None
+
+
+def checked_quote(quote: str | None, text: str) -> tuple[str, str]:
+    """The quote to store and its state: "yes" (found), "repaired", "no", or "" (none)."""
+    if not WORD_RE.search(quote or ""):
+        return quote or "", ""
+    if exact := locate_quote(quote, text):
+        return exact, "yes"
+    if repaired := repair_quote(quote, text):
+        return repaired, "repaired"
+    return quote or "", "no"
+
+
+# A reference to other work: "Smith et al.", "[39]", "[60–62]", "(Smith & Lee, 2016)".
+CITATION_RE = re.compile(
+    r"\bet al\b|\[\s*\d+(?:\s*[,;\u2013-]\s*\d+)*\s*\](?!\s*Hz)"
+    r"|\(\s*[A-Z][^()]{0,80}?\b(?:19|20)\d{2}[a-z]?\s*\)")
+SENTENCE_END_RE = re.compile(r"[.!?](?=\s+[A-Z(\[]|\s*$)")
+
+
+def cites_other_work(quote: str | None, text: str) -> bool:
+    """True if the sentence holding the quote refers to other work.
+
+    Marks findings a paper reports from the studies it cites (introduction,
+    discussion). `quote` is a passage as stored, i.e. copied from `text`.
+    """
+    passage = (quote or "").split(" ... ")[0]
+    start = text.find(passage) if passage else -1
+    if start < 0:
+        return False
+    end = start + len(passage)
+    before = [m.end() for m in SENTENCE_END_RE.finditer(text, max(0, start - 400), start)]
+    after = SENTENCE_END_RE.search(text, end, end + 400)
+    first = before[-1] if before else max(0, start - 400)
+    sentence = text[first:after.end() if after else end + 400]
+    return bool(CITATION_RE.search(sentence))
+
+
+# Words of a reported result: statistics, a direction, a relation or a finding verb. The
+# stems start a word and leave out words that only share them: "specifically",
+# "differential entropy", "as shown in Figure", "alternative", "effective connectivity".
+RESULT_RE = re.compile(
+    r"\bp\s*[<=>\u2264]|\br\s*=|\bF\s*[(\d]|\bt\s*\d|\bd\s*=|\bAUC\b"
+    r"|\b(?:signific|accura|sensitiv|specificit|increas|decreas|higher|lower|reduc|enhanc"
+    r"|elevat|attenuat|greater|smaller|larger|less\b|more\b|strong|weak|worse|better|best\b"
+    r"|outperform|correlat|associat|differ(?!ential)|predict|improv|impair|discriminat"
+    r"|related to|linked|relationship|effect(?!ive)|change|alter(?!nati)|abnormal|deficit"
+    r"|slowing|delay|shift|immature|activation|importan|contribut|found\b|reveal"
+    r"|observ|demonstrat|emerg|(?<!as\s)show(?!n\s+in\s+(?:fig|table|eq|sec))"
+    r"|no\s+\w+\s+(?:between|in)\b|(?:did|was|were)\s+not\b)",
+    re.I)
+
+
+def without_result(effect: str | None, quote: str | None) -> bool:
+    """True if an entry reports no result: no effect size and a quote without one.
+
+    Catches entries a model makes from a method description ("relative power was
+    calculated in delta, theta, ..."), a formula or a list of classifier features. A
+    null result ("did not differ") counts as a result.
+    """
+    effect = effect or ""
+    if re.search(r"\d", effect) or RESULT_RE.search(effect):
+        return False
+    return not RESULT_RE.search(quote or "")
+
+
+def oa_pdf_path(pdf_dir: Path, paper_id: str) -> Path:
+    """Where the open-access PDF of a paper is kept."""
+    return pdf_dir / "oa" / f"{paper_id.replace(':', '_').replace('/', '_')}.pdf"
+
+
+def jats_body(xml_text: str) -> str:
+    """The whole article body of a JATS file as plain text, section by section.
+
+    Introduction to conclusion, with tables and figure captions. Abstract, references
+    and acknowledgements are outside the body (the abstract is added by the pipeline).
+    """
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError:
@@ -28,19 +236,20 @@ def jats_sections(xml_text: str, max_chars: int) -> str:
     if body is None:
         return ""
     parts: list[str] = []
-    for sec in body.findall("sec"):
-        title = collapse_ws("".join(sec.findtext("title") or ""))
-        if title and not SECTION_RE.search(title):
-            continue
-        text = collapse_ws(" ".join(sec.itertext()))
-        if text:
-            parts.append(f"## {title or 'Section'}\n{text}")
-    if not parts:  # unlabeled sections: take the whole body
-        parts.append(collapse_ws(" ".join(body.itertext())))
-    return "\n\n".join(parts)[:max_chars]
+    for child in body:
+        if child.tag == "sec":
+            title = collapse_ws(child.findtext("title") or "")
+            text = collapse_ws(" ".join(child.itertext()))
+            if text:
+                parts.append(f"## {title or 'Section'}\n{text}")
+        else:
+            text = collapse_ws(" ".join(child.itertext()))
+            if text:
+                parts.append(text)
+    return "\n\n".join(parts)
 
 
-def pdf_text(path: Path, max_chars: int) -> str:
+def pdf_text(path: Path) -> str:
     """Text of a PDF without the reference list."""
     from pypdf import PdfReader
 
@@ -53,7 +262,7 @@ def pdf_text(path: Path, max_chars: int) -> str:
     matches = list(REFERENCES_RE.finditer(text))
     if matches and matches[-1].start() > len(text) * 0.5:
         text = text[: matches[-1].start()]
-    return text[:max_chars]
+    return text
 
 
 def pdf_doi(path: Path) -> str:

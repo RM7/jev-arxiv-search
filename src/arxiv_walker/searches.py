@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import copy
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +26,11 @@ class SearchEntry:
     query: str
     enabled: bool
     hits: int | None = None
+    # source: jev - collections whose papers Jev screens, and the inclusion rule.
+    from_collections: list[str] = field(default_factory=list)
+    rule: dict[str, Any] = field(default_factory=dict)
+    # Reuse the stored Jev answers of another `source: jev` entry instead of own ones.
+    answers_from: str = ""
 
 
 class SearchesFileError(Exception):
@@ -63,17 +68,22 @@ def load_searches(path: str) -> list[SearchEntry]:
         if name in seen:
             raise SearchesFileError(f"{path}: duplicate name '{name}'")
         seen.add(name)
-        if source != "arxiv" and source not in SOURCE_NAMES:
+        if source not in ("arxiv", "jev") and source not in SOURCE_NAMES:
             raise SearchesFileError(
                 f"{path}: '{name}' has unknown source '{source}' "
-                f"(use arxiv, {', '.join(SOURCE_NAMES)})"
+                f"(use arxiv, jev, {', '.join(SOURCE_NAMES)})"
             )
-        if source != "arxiv" and not query:
+        if source not in ("arxiv", "jev") and not query:
             raise SearchesFileError(f"{path}: '{name}' needs a 'query'")
+        from_collections = [str(c) for c in (raw.get("from") or [])]
+        if source == "jev" and not from_collections:
+            raise SearchesFileError(f"{path}: '{name}' needs 'from' (collections to screen)")
         hits = raw.get("hits")
         entries.append(SearchEntry(
             name=name, source=source, query=query, enabled=bool(raw.get("enabled", True)),
             hits=int(hits) if isinstance(hits, int) else None,
+            from_collections=from_collections, rule=dict(raw.get("rule") or {}),
+            answers_from=str(raw.get("answers_from") or ""),
         ))
     return entries
 

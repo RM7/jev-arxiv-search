@@ -14,16 +14,46 @@ from openpyxl import load_workbook
 from arxiv_walker.config import Settings
 from arxiv_walker.extract import fulltext
 from arxiv_walker.extract.access import AccessChecker, parse_jop_states
-from arxiv_walker.extract.claude_cli import ClaudeCLI, UsageLimitError
+from arxiv_walker.extract.claude_cli import (
+    ClaudeCLI,
+    ClaudeOutputError,
+    ClaudeUnavailableError,
+    UsageLimitError,
+)
+from arxiv_walker.extract.compare import (
+    export_compare,
+    match_findings,
+    quote_in_text,
+    run_compare,
+)
 from arxiv_walker.extract.export import export_xlsx, import_xlsx
-from arxiv_walker.extract.jobs import RunControl, create_extract_schema, duplicate_groups
+from arxiv_walker.extract.jobs import (
+    RunControl,
+    create_extract_schema,
+    duplicate_groups,
+    usage_summary,
+)
+from arxiv_walker.extract.ollama_backend import ContextTooSmallError, OllamaBackend
 from arxiv_walker.extract.pipeline import ExtractionPipeline, run_pipeline
+from arxiv_walker.extract.schema import PaperExtraction, json_schema
+from arxiv_walker.extract.vocabulary import (
+    HierarchyResult,
+    NameMapping,
+    ProcessMapping,
+    VocabularyResult,
+    build_all,
+)
 from arxiv_walker.store.schema import connect, create_schema
 
 EXTRACTION = {
     "covariates": ["age", "sex", "medication"],
+    "found_biomarkers": ["frontal alpha asymmetry"],
     "biomarkers": [
         {
+            "band_or_component": "alpha",
+            "region": "frontal",
+            "condition": "eyes-closed rest",
+            "computed_on": "-",
             "biomarker": "frontal alpha asymmetry",
             "aliases": ["FAA"],
             "calculation": "ln(right alpha power) - ln(left alpha power)",
@@ -61,8 +91,16 @@ if mode == "invalid":
     print(json.dumps({{"type": "result", "subtype": "success", "is_error": False,
         "result": "no json", "structured_output": {{"covariates": "wrong"}}}}))
     sys.exit(0)
+n = sum(1 for _ in open(here / "calls.log"))
+# Every call uses 2 % of the 5-hour window and 0.5 % of the week.
+print(json.dumps({{"type": "rate_limit_event", "rate_limit_info": {{"unifiedWindows": {{
+    "five_hour": {{"utilization": 0.02 * n, "resetsAt": 1796217600}},
+    "seven_day": {{"utilization": 0.005 * n, "resetsAt": 1796515200}}}}}}}}))
 print(json.dumps({{"type": "result", "subtype": "success", "is_error": False,
-    "result": "", "structured_output": json.loads((here / "output.json").read_text())}}))
+    "result": "", "total_cost_usd": 0.05, "duration_ms": 1000,
+    "usage": {{"input_tokens": 10, "cache_creation_input_tokens": 3000,
+              "cache_read_input_tokens": 600, "output_tokens": 800}},
+    "structured_output": json.loads((here / "output.json").read_text())}}))
 """
 
 
@@ -284,6 +322,86 @@ def test_export_import_roundtrip(env: dict[str, Any]) -> None:
     ).fetchone()[0] == 1
 
 
+class StubVocabularyClaude:
+    """Maps every name to a fixed canonical name / higher-order process."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def ask(self, system_prompt: str, user_text: str, model_cls: Any, schema: Any) -> Any:
+        self.calls += 1
+        names = [line[2:].split(" (")[0] for line in user_text.splitlines()
+                 if line.startswith("- ")]
+        if model_cls is VocabularyResult:
+            return VocabularyResult(mappings=[
+                NameMapping(name=n, canonical_name="frontal alpha asymmetry (FAA)")
+                for n in names])
+        return HierarchyResult(mappings=[
+            ProcessMapping(process=n, higher_order_process="agreed process") for n in names])
+
+
+def test_export_contains_vocabulary_and_hierarchy(env: dict[str, Any]) -> None:
+    run_pipeline(env["pipeline"](), limit=10, seed=1)
+    con = env["con"]
+    claude = StubVocabularyClaude()
+    assert build_all(con, claude) == (1, 2)
+    path = env["tmp"] / "out.xlsx"
+    export_xlsx(con, path)
+
+    wb = load_workbook(path)
+    ws = wb["Biomarkers"]
+    header = [c.value for c in ws[1]]
+    row = [c.value for c in ws[2]]
+    assert row[header.index("canonical_name")] == "frontal alpha asymmetry (FAA)"
+    assert row[header.index("higher_order_cognitive_process")] == "agreed process"
+    assert row[header.index("higher_order_physiological_process")] == "agreed process"
+    vocab = wb["Vocabulary"]
+    vh = [c.value for c in vocab[1]]
+    assert vocab.cell(row=2, column=vh.index("n_papers") + 1).value == 3
+    assert wb["Process hierarchy"].max_row == 3
+
+    # A second export only sends new names to Claude.
+    calls = claude.calls
+    assert build_all(con, claude) == (0, 0)
+    assert claude.calls == calls
+
+
+def test_usage_is_measured_and_extrapolated(env: dict[str, Any]) -> None:
+    run_pipeline(env["pipeline"](), limit=10, seed=1)
+    con = env["con"]
+    rows = con.execute(
+        "SELECT COUNT(*), SUM(output_tokens), SUM(claude_calls) FROM extract_usage "
+        "WHERE step = 'claude'").fetchone()
+    assert rows == (3, 2400, 3)
+    u = usage_summary(con, total_papers=8)
+    assert u["extracted"] == 3 and u["tokens_per_paper"]["cache_creation"] == 3000
+    assert u["cost_usd_per_paper"] == pytest.approx(0.05)
+    assert u["util_per_paper"]["five_hour"] == pytest.approx(0.02)
+    assert u["util_per_paper"]["seven_day"] == pytest.approx(0.005)
+    # Paper fields and finding fields: two Jev requests per paper; triage in chunks of ten.
+    assert u["jev_calls_per_paper"]["fields"] == 2
+    assert u["jev_calls"]["jev_triage"] == 1
+    # 3 of 4 triaged non-duplicates kept; 4 of 8 candidates not triaged yet: 3 left.
+    assert u["remaining_papers"] == pytest.approx(3)
+    # 50 papers per 5 hours = 10/h, but 200 per week = 1.19/h: the weekly limit binds.
+    assert u["papers_per_hour_with_limits"] == pytest.approx(200 / 168)
+
+
+def test_missing_fulltext_is_retried_instead_of_using_the_abstract(env: dict[str, Any]) -> None:
+    con = env["con"]
+    create_extract_schema(con)
+    for pid in ("pmid:1", "pmid:2", "pmid:5"):
+        con.execute("INSERT INTO paper_access VALUES (?, 'pmc_xml', 'open access', '', '', '', "
+                    "NULL)", [pid])
+    # Europe PMC does not answer (the test transport returns 404 for everything).
+    result = run_pipeline(env["pipeline"](), limit=10, seed=1)
+    assert result.completed == 0 and len(result.errors) == 3
+    assert _calls(env["fake"]) == 0
+    assert con.execute(
+        "SELECT COUNT(*) FROM extract_jobs WHERE step = 'claude' AND status = 'error' "
+        "AND message LIKE 'full text (pmc_xml)%'").fetchone()[0] == 3
+
+
 def test_pdf_folder_matches_by_doi(tmp_path: Path, env: dict[str, Any]) -> None:
     from pypdf import PdfWriter
 
@@ -307,7 +425,6 @@ def test_pdf_folder_matches_by_doi(tmp_path: Path, env: dict[str, Any]) -> None:
 def test_claude_limit_message_is_detected(env: dict[str, Any]) -> None:
     (env["fake"] / "mode").write_text("limit")
     claude = ClaudeCLI(env["control"].work_dir, claude_bin=str(env["fake"] / "claude"))
-    from arxiv_walker.extract.schema import PaperExtraction, json_schema
 
     with pytest.raises(UsageLimitError) as e:
         claude.ask("system", "text", PaperExtraction, json_schema())
@@ -359,3 +476,360 @@ def test_raising_the_limit_selects_already_triaged_papers(env: dict[str, Any]) -
     assert _calls(env["fake"]) == 3
     # No new triage call was needed (only the Jev field calls of the two new papers).
     assert env["engine"].calls - calls_before == 4
+
+
+def test_extraction_reuses_checked_access(env: dict[str, Any]) -> None:
+    con = env["con"]
+    create_extract_schema(con)
+    con.execute("INSERT INTO paper_access VALUES ('pmid:1', 'oa_pdf', 'open access', "
+                "'https://doi.org/10.1000/AAA', 'https://repo/1.pdf', '', NULL)")
+    run_pipeline(env["pipeline"](), limit=10, seed=1)
+    assert con.execute(
+        "SELECT fulltext_access, oa_pdf_url FROM extract_papers WHERE paper_id = 'pmid:1'"
+    ).fetchone() == ("open access", "https://repo/1.pdf")
+    # Papers checked by the extraction itself are stored for later runs too.
+    assert con.execute(
+        "SELECT COUNT(*) FROM paper_access WHERE paper_id = 'pmid:2'").fetchone()[0] == 1
+
+
+COMPARE_TEXT = ("# Title\nFrontal EEG asymmetry in major depression\n\n# Full text\n"
+        "Frontal alpha asymmetry was reduced in depression. Theta power was unchanged.")
+
+
+def _ollama(answers: list[dict[str, Any]], seen: list[dict] | None = None) -> OllamaBackend:
+    replies = iter(answers)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if seen is not None:
+            seen.append(body)
+        return httpx.Response(200, json=next(replies))
+
+    return OllamaBackend(url="http://100.64.0.1:11434", _transport=httpx.MockTransport(handler))
+
+
+def _reply(content: Any, done_reason: str = "stop") -> dict[str, Any]:
+    return {"message": {"content": content if isinstance(content, str) else json.dumps(content)},
+            "prompt_eval_count": 1200, "eval_count": 300, "done_reason": done_reason}
+
+
+def test_ollama_backend_sends_schema_and_context() -> None:
+    seen: list[dict] = []
+    backend = _ollama([_reply(EXTRACTION)], seen)
+    result = backend.ask("Extract.", COMPARE_TEXT, PaperExtraction, json_schema())
+    assert result.biomarkers[0].biomarker == "frontal alpha asymmetry"
+    body = seen[0]
+    assert body["format"] == json_schema() and body["think"] is False
+    assert body["options"] == {"num_ctx": 49152, "num_predict": 8192, "temperature": 0.0,
+                               "seed": 42}
+    # The schema is also part of the prompt, since the model only sees the messages.
+    assert '"biomarkers"' in body["messages"][0]["content"]
+    assert backend.pop_calls()[0]["output_tokens"] == 300
+
+
+def test_ollama_backend_errors() -> None:
+    backend = _ollama([_reply("not json"), _reply(EXTRACTION)])
+    assert backend.ask("Extract.", COMPARE_TEXT, PaperExtraction, json_schema()).biomarkers
+    with pytest.raises(ClaudeOutputError) as cut:
+        _ollama([_reply('{"biomarkers": [', done_reason="length")]).ask(
+            "Extract.", COMPARE_TEXT, PaperExtraction, json_schema())
+    # The cut answer is kept, to see whether the model was repeating itself.
+    assert cut.value.raw == '{"biomarkers": ['
+    with pytest.raises(ContextTooSmallError):
+        _ollama([]).ask("Extract.", "x" * 200_000, PaperExtraction, json_schema())
+
+    def down(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("no route to host")
+
+    offline = OllamaBackend(_transport=httpx.MockTransport(down))
+    with pytest.raises(ClaudeUnavailableError):
+        offline.ask("Extract.", COMPARE_TEXT, PaperExtraction, json_schema())
+
+
+def test_quotes_and_matching() -> None:
+    assert quote_in_text("Frontal  alpha asymmetry was REDUCED in depression.", COMPARE_TEXT)
+    assert quote_in_text("Frontal alpha asymmetry ... Theta power was unchanged", COMPARE_TEXT)
+    assert quote_in_text("Alpha asymmetry was increased in depression", COMPARE_TEXT) is False
+    # An added comma is not a different quote, a changed word is.
+    assert quote_in_text("Frontal alpha asymmetry was reduced, in depression", COMPARE_TEXT)
+    assert quote_in_text("Frontal alpha asymmetry was lowered in depression", COMPARE_TEXT) \
+        is False
+    assert quote_in_text("", COMPARE_TEXT) is None
+    left = [{"biomarker": "frontal alpha asymmetry"}, {"biomarker": "P300 amplitude"}]
+    right = [{"biomarker": "Frontal alpha asymmetry (FAA)"}, {"biomarker": "theta power"}]
+    pairs = match_findings(left, right)
+    assert (left[0], right[0]) == pairs[0][:2]
+    # All words of the shorter name in the longer one; other bands are no match.
+    assert match_findings([{"biomarker": "N2pc laterality difference"}],
+                          [{"biomarker": "N2pc"}])[0][2] == 1.0
+    assert match_findings([{"biomarker": "alpha band power"}],
+                          [{"biomarker": "beta band power"}])[0][1] is None
+    assert {(a and a["biomarker"], b and b["biomarker"]) for a, b, _ in pairs[1:]} == {
+        ("P300 amplitude", None), (None, "theta power")}
+
+
+def test_compare_run_and_export(env: dict[str, Any], tmp_path: Path) -> None:
+    run_pipeline(env["pipeline"](), limit=10, seed=1)
+    con = env["con"]
+    other = dict(EXTRACTION)
+    other["biomarkers"] = [dict(EXTRACTION["biomarkers"][0], biomarker="Frontal alpha asymmetry",
+                                evidence_quote="An invented sentence.")]
+    backend = _ollama([_reply(other)] * 3)
+    texts: list[str] = []
+
+    def text_for(pid: str) -> tuple[str, str]:
+        texts.append(pid)
+        return COMPARE_TEXT, "fulltext (PMC XML)"
+
+    control = RunControl(tmp_path / "w")
+    result = run_compare(con, "gemma", backend, text_for, control, limit=2, echo=lambda s: None)
+    assert result.done == 2
+    # Resumes; the Claude results are untouched.
+    result = run_compare(con, "gemma", backend, text_for, control, echo=lambda s: None)
+    assert result.done == 1 and len(texts) == 3
+    assert con.execute("SELECT COUNT(*) FROM extract_findings").fetchone()[0] == 3
+
+    totals = {t["metric"]: t["value"] for t in export_compare(con, "gemma", tmp_path / "c.xlsx")}
+    assert totals["Matched one-to-one"] == 3
+    assert totals["Claude findings with a similar finding of the other model"] == "100%"
+    assert totals["Claude quotes found verbatim in the text"] == "100%"
+    assert totals["Other model's quotes found verbatim in the text"] == "0%"
+    wb = load_workbook(tmp_path / "c.xlsx")
+    assert wb.sheetnames == ["Totals", "Summary", "Side by side"]
+    assert wb["Side by side"].max_row == 4
+
+
+JATS = """<article><front><article-meta><abstract><p>Abstract text.</p></abstract>
+</article-meta></front><body>
+<sec><title>Introduction</title><p>Alpha asymmetry has been linked to depression.</p></sec>
+<sec><title>Methods</title><p>We recorded resting EEG.</p>
+<table-wrap><caption><p>Table 1</p></caption><table><tr><td>FAA</td><td>0.12</td></tr></table>
+</table-wrap></sec>
+<sec><title>Discussion</title><p>Asymmetry was reduced.</p></sec>
+</body><back><ack><p>We thank the funders.</p></ack><ref-list><ref>Ref 1</ref></ref-list></back>
+</article>"""
+
+
+def test_jats_body_keeps_the_whole_article() -> None:
+    text = fulltext.jats_body(JATS)
+    for part in ("## Introduction", "linked to depression", "## Methods", "FAA 0.12",
+                 "## Discussion"):
+        assert part in text
+    # Abstract (added by the pipeline), acknowledgements and references are outside the body.
+    assert "Abstract text" not in text and "funders" not in text and "Ref 1" not in text
+
+
+def test_long_full_text_is_an_error_not_cut(env: dict[str, Any], monkeypatch) -> None:
+    monkeypatch.setattr(ExtractionPipeline, "_text_for",
+                        lambda self, paper, row: ("x" * 500, "fulltext (PMC XML)"))
+    pipeline = env["pipeline"]()
+    pipeline.cfg.max_fulltext_chars = 400
+    result = run_pipeline(pipeline, limit=10, seed=1)
+    assert result.completed == 0 and len(result.errors) == 3
+    assert _calls(env["fake"]) == 0
+    con = env["con"]
+    assert con.execute(
+        "SELECT COUNT(*) FROM extract_jobs WHERE step = 'claude' AND status = 'error' "
+        "AND message LIKE 'full text has 500 characters%'").fetchone()[0] == 3
+    assert con.execute(
+        "SELECT MAX(text_chars) FROM extract_papers").fetchone()[0] == 500
+
+
+def test_ollama_reports_a_cut_prompt() -> None:
+    reply = _reply(EXTRACTION)
+    reply["prompt_eval_count"] = 45000  # Ollama filled the whole context: prompt was cut
+    with pytest.raises(ContextTooSmallError, match="needs num_ctx >= 53,192"):
+        _ollama([reply]).ask("Extract.", COMPARE_TEXT, PaperExtraction, json_schema())
+
+
+PAPER_TEXT = ("Nonlinear metrics, such as Higuchi’s Fractal Dimension (10%) and the Hurst (12%) "
+              "and Lyapunov (10%) exponents, were crucial for capturing the complexity of EEG "
+              "signals. Theta power (4–7 Hz) was higher in MDD.")
+
+
+def test_locate_quote_returns_the_passage_of_the_paper() -> None:
+    # The model added a comma and changed the apostrophe: the paper's own wording comes back.
+    quote = ("Nonlinear metrics, such as Higuchi's Fractal Dimension (10%), and the Hurst (12%) "
+             "and Lyapunov (10%) exponents")
+    assert fulltext.locate_quote(quote, PAPER_TEXT) == (
+        "Nonlinear metrics, such as Higuchi’s Fractal Dimension (10%) and the Hurst (12%) "
+        "and Lyapunov (10%) exponents")
+    assert fulltext.locate_quote("Nonlinear metrics ... Theta power (4-7 Hz)", PAPER_TEXT) == (
+        "Nonlinear metrics ... Theta power (4–7 Hz")
+    assert fulltext.locate_quote("Theta power was lower in MDD", PAPER_TEXT) is None
+    assert fulltext.locate_quote("", PAPER_TEXT) is None
+
+
+def test_pipeline_stores_the_exact_quote(env: dict[str, Any], monkeypatch) -> None:
+    out = json.loads(json.dumps(EXTRACTION))
+    out["biomarkers"][0]["evidence_quote"] = "Frontal alpha asymmetry was reduced, in depression"
+    out["biomarkers"].append(dict(out["biomarkers"][0], biomarker="theta power",
+                                  evidence_quote="Theta power was strongly increased."))
+    (env["fake"] / "output.json").write_text(json.dumps(out))
+    monkeypatch.setattr(
+        ExtractionPipeline, "_text_for",
+        lambda self, paper, row: (f"# Full text\n{COMPARE_TEXT}", "fulltext (PMC XML)"))
+    run_pipeline(env["pipeline"](), limit=1, seed=1)
+    rows = env["con"].execute(
+        "SELECT evidence_quote, quote_in_text FROM extract_findings ORDER BY finding_idx"
+    ).fetchall()
+    assert rows == [("Frontal alpha asymmetry was reduced in depression", "yes"),
+                    ("Theta power was strongly increased.", "no")]
+    # A second extraction keeps the first one in the history, with the new column.
+    env["con"].execute("DELETE FROM extract_jobs WHERE step = 'claude'")
+    run_pipeline(env["pipeline"](), limit=1, seed=1)
+    assert env["con"].execute(
+        "SELECT COUNT(*) FROM extract_findings_history WHERE quote_in_text = 'yes'"
+    ).fetchone()[0] == 1
+
+
+def test_cell_value_drops_control_characters() -> None:
+    from arxiv_walker.extract.export import cell_value
+    # JSON "\beta" without escaping decodes to a backspace followed by "eta".
+    assert cell_value(json.loads('"$\\beta = 0.4$"')) == "$eta = 0.4$"
+    assert cell_value(3) == 3
+
+
+def test_locate_quote_reads_latex_and_skips_line_numbers() -> None:
+    text = ("The frequency bands of interest are θ (4–8 Hz) and β (12–30 Hz): RP.\n"
+            "relative power in alpha [8,13), beta  120 [13,30), and gamma [30,45) Hz.")
+    assert fulltext.locate_quote("are $\\theta$ (4–8 Hz) and $\\beta$ (12–30 Hz)", text) \
+        == "are θ (4–8 Hz) and β (12–30 Hz"
+    # "\beta" written into JSON unescaped decodes to a backspace.
+    assert fulltext.locate_quote(json.loads('"and \\beta (12"'), text) == "and β (12"
+    # The line number 120 of the PDF is kept in the stored passage.
+    assert fulltext.locate_quote("alpha [8,13), beta [13,30), and gamma", text) \
+        == "alpha [8,13), beta  120 [13,30), and gamma"
+    # Numbers are only skipped inside a passage, and the quote's own numbers must match.
+    assert fulltext.locate_quote("beta [13,31)", text) is None
+
+
+def test_cites_other_work_reads_the_whole_sentence() -> None:
+    text = ("Insomnia is common. It was found by Merica et al. that delta power is lower in "
+            "insomnia [ 39 ]. Beta power was higher in REM sleep [60–62]. We found that ITPC "
+            "rose after stimulation (Fig. 2). Beta [13, 30] Hz power was unchanged. Our result "
+            "matches earlier work (Smith & Lee, 2016).")
+    assert fulltext.cites_other_work("delta power is lower in insomnia", text)
+    assert fulltext.cites_other_work("Beta power was higher in REM sleep", text)
+    assert fulltext.cites_other_work("Our result matches earlier work", text)
+    # Own results, a frequency range in brackets, and quotes not in the text are not marked.
+    assert not fulltext.cites_other_work("ITPC rose after stimulation", text)
+    assert not fulltext.cites_other_work("power was unchanged", text)
+    assert not fulltext.cites_other_work("not in the text", text)
+
+
+def test_checked_quote_repairs_small_changes() -> None:
+    text = ("Methods follow. It was found by Merica et al. that the spectral power in chronic "
+            "insomnia patients is lower for delta and theta band frequencies. Results follow.")
+    # One word added by the model: the paper's own sentence is stored instead.
+    assert fulltext.checked_quote(
+        "It was found that by Merica et al. that the spectral power in chronic insomnia "
+        "patients is lower for delta and theta band frequencies.", text) == (
+        "It was found by Merica et al. that the spectral power in chronic insomnia patients "
+        "is lower for delta and theta band frequencies", "repaired")
+    assert fulltext.checked_quote("the spectral power in chronic insomnia", text) == (
+        "the spectral power in chronic insomnia", "yes")
+    # Too few words in common: not repaired.
+    assert fulltext.checked_quote("spectral power was higher in healthy sleepers", text) == (
+        "spectral power was higher in healthy sleepers", "no")
+    assert fulltext.checked_quote("", text) == ("", "")
+
+
+def test_matching_ignores_band_and_region_words_in_names() -> None:
+    from arxiv_walker.extract.compare import finding_similarity
+    claude = {"biomarker": "frontal alpha asymmetry", "band_or_component": "alpha",
+              "region": "frontal (F4-F3)"}
+    gemma = {"biomarker": "alpha wave asymmetry (AA) at F4-F3", "band_or_component": "alpha",
+             "region": "F4-F3"}
+    assert finding_similarity(claude, gemma) >= 1.0
+    # An electrode lies over a lobe; another lobe, band or measure is another finding.
+    assert finding_similarity(claude, dict(gemma, region="F3")) >= 1.0
+    assert finding_similarity(claude, dict(gemma, region="PO2-PO1")) == 0.0
+    assert finding_similarity(claude, dict(gemma, band_or_component="beta")) == 0.0
+    assert finding_similarity(claude, dict(gemma, biomarker="alpha power")) == 0.0
+    # No region on one side is no contradiction.
+    assert finding_similarity(claude, dict(gemma, region="-")) >= 1.0
+    assert finding_similarity(
+        {"biomarker": "alpha band spectral power", "band_or_component": "alpha"},
+        {"biomarker": "spectral entropy", "band_or_component": "-"}) == 0.0
+    assert finding_similarity({"biomarker": "power", "band_or_component": "delta (0.5–3.9 Hz)"},
+                              {"biomarker": "power", "band_or_component": "0.75 Hz"}) == 0.0
+
+
+def test_display_name_is_built_from_the_fields() -> None:
+    from arxiv_walker.extract.schema import display_name
+    assert display_name({"biomarker": "energy", "computed_on": "coherence adjacency matrix",
+                         "band_or_component": "alpha", "region": "whole scalp",
+                         "condition": "eyes-closed rest"}) == (
+        "alpha energy of coherence adjacency matrix [whole scalp; eyes-closed rest]")
+    # No band twice, nothing for "-".
+    assert display_name({"biomarker": "theta/beta ratio", "computed_on": "-",
+                         "band_or_component": "theta", "region": "-", "condition": "-"}) \
+        == "theta/beta ratio"
+    assert display_name({"biomarker": "amplitude", "computed_on": "-",
+                         "band_or_component": "P300", "region": "parietal (Pz)",
+                         "condition": "oddball task"}) \
+        == "P300 amplitude [parietal (Pz); oddball task]"
+
+
+def test_unique_findings_drops_only_exact_repeats() -> None:
+    from arxiv_walker.extract.schema import BiomarkerFinding, unique_findings
+    first = BiomarkerFinding.model_validate(EXTRACTION["biomarkers"][0])
+    other_result = first.model_copy(update={"effect_size_performance": "r = 0.2"})
+    assert unique_findings([first, first.model_copy(), other_result]) == [first, other_result]
+
+
+def test_matching_keeps_bands_apart() -> None:
+    left = [{"biomarker": "path length", "band_or_component": "alpha"},
+            {"biomarker": "path length", "band_or_component": "theta"}]
+    right = [{"biomarker": "Path length L", "band_or_component": "theta"},
+             {"biomarker": "Path length L", "band_or_component": "alpha"}]
+    pairs = match_findings(left, right)
+    assert {(a["band_or_component"], b["band_or_component"]) for a, b, _ in pairs} \
+        == {("alpha", "alpha"), ("theta", "theta")}
+
+
+def test_without_entry_finds_listed_biomarkers_missing_from_the_entries() -> None:
+    from arxiv_walker.extract.compare import without_entry
+    entries = [
+        {"biomarker": "relative power", "band_or_component": "delta", "region": "-",
+         "computed_on": "-", "condition": "-"},
+        {"biomarker": "AvgEnt", "band_or_component": "-", "region": "frontal (FL)",
+         "computed_on": "mMSE vectors", "condition": "-"},
+    ]
+    assert without_entry(
+        ["relative delta power", "relative theta power", "AvgEnt, left frontal",
+         "spindle density, NREM sleep"], entries,
+    ) == ["relative theta power", "spindle density, NREM sleep"]
+
+
+def test_without_result_marks_method_descriptions_not_null_results() -> None:
+    from arxiv_walker.extract.fulltext import without_result
+    method = ("For each channel, relative power was calculated in delta [1,4), theta [4,8) "
+              "and alpha [8,13) Hz")
+    assert without_result("", method)
+    assert without_result("", "m4 = sum k^4 Pk / sum Pk")
+    assert without_result("", "")
+    # Words that only share a stem with a result word.
+    assert without_result("", "Specifically, theta and alpha bands were extracted")
+    assert without_result("", "They used differential entropy features as input")
+    assert without_result("", "The features are concatenated as shown in Figure 2")
+    # A number in the effect field, a direction or a null result is a result.
+    assert not without_result("d = 0.62", method)
+    assert not without_result("", "Theta power was higher in patients")
+    assert not without_result("", "Spindle counts did not differ between conditions")
+
+
+def test_only_a_list_first_backend_gets_the_list() -> None:
+    from arxiv_walker.extract.claude_cli import ClaudeCLI, extraction_prompt
+    from arxiv_walker.extract.ollama_backend import OllamaBackend
+    assert OllamaBackend.list_first and not ClaudeCLI.list_first
+    with_list, without = json_schema(list_first=True), json_schema(list_first=False)
+    assert "found_biomarkers" in with_list["required"]
+    assert "found_biomarkers" not in without["properties"]
+    assert "found_biomarkers" in extraction_prompt(True)
+    assert "found_biomarkers" not in extraction_prompt(False)
+    assert "list-first" not in extraction_prompt(True) + extraction_prompt(False)
+    # A Claude answer without the list is still a valid extraction.
+    assert PaperExtraction.model_validate(
+        {"covariates": [], "biomarkers": []}).found_biomarkers == []

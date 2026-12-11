@@ -154,3 +154,8 @@ def build_process_hierarchy(con: duckdb.DuckDBPyConnection, claude: ClaudeCLI) -
                     )
         total += len(items)
     return total
+
+
+def build_all(con: duckdb.DuckDBPyConnection, claude: ClaudeCLI) -> tuple[int, int]:
+    """Canonical names, then the process hierarchy; only new names are sent to Claude."""
+    return build_vocabulary(con, claude), build_process_hierarchy(con, claude)

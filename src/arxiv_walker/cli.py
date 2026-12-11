@@ -18,11 +18,22 @@ from arxiv_walker.config import Settings, load_settings, project_path
 from arxiv_walker.decision.base import DecisionEngine, DecisionError
 from arxiv_walker.decision.factory import make_decision_engine
 from arxiv_walker.extract.access import AccessChecker
+from arxiv_walker.extract.access_run import access_summary, run_access_check
 from arxiv_walker.extract.claude_cli import ClaudeCLI, ClaudeUnavailableError
+from arxiv_walker.extract.compare import export_compare, run_compare
 from arxiv_walker.extract.export import export_xlsx, import_xlsx
-from arxiv_walker.extract.jobs import STEPS, RunControl, create_extract_schema
+from arxiv_walker.extract.fetch import fetch_summary, run_fetch
+from arxiv_walker.extract.jobs import (
+    STEPS,
+    RunControl,
+    candidate_papers,
+    create_extract_schema,
+    log_usage,
+    usage_summary,
+)
+from arxiv_walker.extract.ollama_backend import OllamaBackend
 from arxiv_walker.extract.pipeline import ExtractionPipeline, run_pipeline
-from arxiv_walker.extract.vocabulary import build_process_hierarchy, build_vocabulary
+from arxiv_walker.extract.vocabulary import build_all
 from arxiv_walker.index.fts import build_fts_index
 from arxiv_walker.index.metadata import MetadataStore
 from arxiv_walker.index.taxonomy import build_collection_subtree, build_tree
@@ -33,6 +44,7 @@ from arxiv_walker.ingest.collections import (
     prune_orphans,
 )
 from arxiv_walker.ingest.kaggle_snapshot import ingest_snapshot
+from arxiv_walker.screen import materialize, review_rows, run_screen, screen_summary
 from arxiv_walker.search.rerank import rerank_papers
 from arxiv_walker.search.walker import Walker
 from arxiv_walker.searches import (
@@ -331,7 +343,7 @@ def fetch(
 ) -> None:
     """Run search strings from searches.yaml and store the results as collections."""
     settings = load_settings()
-    entries = [e for e in _load_entries(settings) if e.source != "arxiv"]
+    entries = [e for e in _load_entries(settings) if e.source not in ("arxiv", "jev")]
     if not all_entries:
         unknown = set(name or []) - {e.name for e in entries}
         if unknown or not name:
@@ -480,11 +492,374 @@ def prune(
         con.close()
 
 
+screen_app = typer.Typer(
+    no_args_is_help=True,
+    help="Let Jev select papers from other collections into a new collection (source: jev).",
+)
+app.add_typer(screen_app, name="screen")
+
+
+def _screen_entry(settings: Settings, name: str | None) -> SearchEntry:
+    entries = [e for e in _load_entries(settings) if e.source == "jev"]
+    if name is None and len(entries) == 1:
+        return entries[0]
+    match = [e for e in entries if e.name == name]
+    if not match:
+        typer.echo(
+            "Error: pass --name with one of the `source: jev` entries: "
+            f"{', '.join(e.name for e in entries) or '(none in the searches file)'}",
+            err=True,
+        )
+        raise typer.Exit(1)
+    return match[0]
+
+
+def _screen_context(settings: Settings, data_dir: str | None) -> tuple[str, RunControl]:
+    db_path = _db_path(settings, data_dir)
+    _require_db(db_path)
+    return db_path, RunControl(Path(db_path).parent / "screen_work")
+
+
+def _echo_summary(summary: dict[str, Any]) -> None:
+    typer.echo(f"Screened {summary['screened']} of {summary['total']} papers.")
+    for outcome, n in sorted(summary["outcomes"].items(), key=lambda x: -x[1]):
+        typer.echo(f"  {outcome:20} {n:7}")
+    typer.echo(f"Included: {summary['included']}, of these borderline "
+               f"(p(EEG marker) below {summary['rule']['exclude_min']}): {summary['borderline']}")
+    flagged = summary["included_flagged"]
+    typer.echo(f"  included but likely neurological only: {flagged['neuro_only']}, "
+               f"reviews: {flagged['is_review']}")
+    if summary["extrapolated"] is not None and summary["screened"] < summary["total"]:
+        typer.echo(f"Extrapolated to all {summary['total']} papers: "
+                   f"about {summary['extrapolated']} included.")
+    if summary["pilot_relevant"]:
+        typer.echo("Papers relevant in the extraction pilot: " + ", ".join(
+            f"{k} {v}" for k, v in sorted(summary["pilot_relevant"].items())))
+
+
+def _materialize(settings: Settings, con: duckdb.DuckDBPyConnection, entry: SearchEntry) -> None:
+    # The papers are already in the full-text index; only membership changes.
+    n = materialize(con, entry, settings)
+    _sync_stats(settings, con)
+    path = _searches_path(settings)
+    summary = screen_summary(con, entry)
+    if path is not None:
+        write_stats(path, {entry.name: {"hits": summary["screened"],
+                                        "counted_at": datetime.now()}})
+    typer.echo(f"Collection {entry.name}: {n} papers.")
+    _echo_summary(summary)
+
+
+@screen_app.command("run")
+def screen_run(
+    name: str | None = typer.Option(None, "--name", help="`source: jev` entry"),
+    limit: int = typer.Option(
+        0, "--limit", help="Papers to screen in total, in random order (0 = all)"
+    ),
+    seed: int = typer.Option(1, "--seed", help="Seed of the random paper order"),
+    parallel: int = typer.Option(4, "--parallel", help="Jev calls at the same time"),
+    backend: str | None = typer.Option(None, "--backend", help="Jev backend (jev or mock)"),
+    data_dir: str | None = typer.Option(None, "--data-dir", help="Data directory"),
+) -> None:
+    """Screen (or continue screening) and store the included papers as a collection."""
+    import signal
+
+    settings = load_settings()
+    entry = _screen_entry(settings, name)
+    db_path, control = _screen_context(settings, data_dir)
+    engine = _make_engine(settings, backend)
+
+    def on_sigint(signum: int, frame: Any) -> None:
+        if control.interrupted:
+            raise KeyboardInterrupt
+        control.interrupted = True
+        typer.echo("\nStopping after the current batch (Ctrl+C again to abort now) ...")
+
+    signal.signal(signal.SIGINT, on_sigint)
+    control.clear_stop()
+    con = _connect_or_explain(db_path, control)
+    try:
+        t = time.time()
+        result = run_screen(
+            con, engine, entry, settings.decision.model, control,
+            limit=limit, seed=seed, parallel=parallel, echo=typer.echo,
+        )
+        sec = time.time() - t
+        if result.screened:
+            typer.echo(f"Screened {result.screened} papers in {sec / 60:.1f} min "
+                       f"({sec / result.screened:.2f} s per paper).")
+        _materialize(settings, con, entry)
+    finally:
+        con.close()
+    if result.paused:
+        control.clear_stop()
+        typer.echo(f"Paused: {result.paused}. Continue with `arxiv-walker screen run`.")
+
+
+@screen_app.command("rebuild")
+def screen_rebuild(
+    name: str | None = typer.Option(None, "--name", help="`source: jev` entry"),
+    data_dir: str | None = typer.Option(None, "--data-dir", help="Data directory"),
+) -> None:
+    """Apply the (changed) rule from the searches file again, without Jev calls."""
+    settings = load_settings()
+    entry = _screen_entry(settings, name)
+    db_path, control = _screen_context(settings, data_dir)
+    con = _connect_or_explain(db_path, control)
+    try:
+        _materialize(settings, con, entry)
+    finally:
+        con.close()
+
+
+@screen_app.command("stats")
+def screen_stats(
+    name: str | None = typer.Option(None, "--name", help="`source: jev` entry"),
+    xlsx: str | None = typer.Option(
+        None, "--xlsx", help="Also write random papers per outcome to check by hand"
+    ),
+    per_group: int = typer.Option(30, "--per-group", help="Papers per outcome in --xlsx"),
+    data_dir: str | None = typer.Option(None, "--data-dir", help="Data directory"),
+) -> None:
+    """Outcomes of the screening under the current rule."""
+    from openpyxl import Workbook
+
+    settings = load_settings()
+    entry = _screen_entry(settings, name)
+    db_path, control = _screen_context(settings, data_dir)
+    con = _connect_or_explain(db_path, control, read_only=True)
+    try:
+        _echo_summary(screen_summary(con, entry))
+        rows = review_rows(con, entry, per_group) if xlsx else []
+    finally:
+        con.close()
+    if xlsx:
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "Check"
+        if rows:
+            ws.append(list(rows[0]))
+            for row in rows:
+                ws.append(list(row.values()))
+            ws.freeze_panes = "A2"
+            ws.auto_filter.ref = ws.dimensions
+        wb.save(xlsx)
+        typer.echo(f"Written {xlsx}: {len(rows)} papers to check.")
+
+
+@screen_app.command("pause")
+def screen_pause(
+    data_dir: str | None = typer.Option(None, "--data-dir", help="Data directory"),
+) -> None:
+    """Ask a running `screen run` to stop after the current batch."""
+    settings = load_settings()
+    _, control = _screen_context(settings, data_dir)
+    control.request_stop()
+    typer.echo("Stop requested; the screening stops after the current batch.")
+
+
+fulltext_app = typer.Typer(
+    no_args_is_help=True,
+    help="Check where the full texts of a collection can be read (open access, licences).",
+)
+app.add_typer(fulltext_app, name="fulltext")
+
+
+def _unpaywall_email() -> str:
+    email = os.environ.get("UNPAYWALL_EMAIL", "")
+    if not email:
+        typer.echo("Note: UNPAYWALL_EMAIL is not set in .env; open-access PDFs are only found "
+                   "via Europe PMC.", err=True)
+    return email
+
+
+def _echo_access(summary: dict[str, Any]) -> None:
+    typer.echo(f"Checked {summary['checked']} of {summary['total']} papers.")
+    labels = {
+        "pmc_xml": "full text as PMC XML", "oa_pdf": "open-access PDF link",
+        "oa_landing_only": "open access, no direct link", "none": "no open-access full text",
+    }
+    typer.echo("Full-text route:")
+    for route, n in sorted(summary["routes"].items(), key=lambda x: -x[1]):
+        typer.echo(f"  {labels.get(route, route):30} {n:7}")
+    typer.echo("Access:")
+    for status, n in sorted(summary["status"].items(), key=lambda x: -x[1]):
+        typer.echo(f"  {status:40} {n:7}")
+
+
+@fulltext_app.command("check")
+def fulltext_check(
+    collection: str = typer.Option("eeg_biomarker_jev", "--collection", help="Collection"),
+    limit: int = typer.Option(0, "--limit", help="Papers to check in total (0 = all)"),
+    parallel: int = typer.Option(8, "--parallel", help="Papers checked at the same time"),
+    data_dir: str | None = typer.Option(None, "--data-dir", help="Data directory"),
+) -> None:
+    """Check (or continue checking) full-text access; stop with Ctrl+C or `fulltext pause`."""
+    import signal
+
+    settings = load_settings()
+    db_path = _db_path(settings, data_dir)
+    _require_db(db_path)
+    control = RunControl(Path(db_path).parent / "fulltext_work")
+    email = _unpaywall_email()
+
+    def make_checker() -> AccessChecker:
+        return AccessChecker(settings.extract.libraries, unpaywall_email=email)
+
+    def on_sigint(signum: int, frame: Any) -> None:
+        if control.interrupted:
+            raise KeyboardInterrupt
+        control.interrupted = True
+        typer.echo("\nStopping after the current batch (Ctrl+C again to abort now) ...")
+
+    signal.signal(signal.SIGINT, on_sigint)
+    control.clear_stop()
+    con = _connect_or_explain(db_path, control)
+    try:
+        t = time.time()
+        result = run_access_check(con, collection, make_checker, control, limit=limit,
+                                  parallel=parallel, echo=typer.echo)
+        sec = time.time() - t
+        if result.checked:
+            typer.echo(f"Checked {result.checked} papers in {sec / 60:.1f} min "
+                       f"({sec / result.checked:.2f} s per paper).")
+        _echo_access(access_summary(con, collection))
+    finally:
+        con.close()
+    if result.paused:
+        control.clear_stop()
+        typer.echo(f"Paused: {result.paused}. Continue with `arxiv-walker fulltext check`.")
+
+
+@fulltext_app.command("fetch")
+def fulltext_fetch(
+    collection: str = typer.Option("eeg_biomarker_jev", "--collection", help="Collection"),
+    limit: int = typer.Option(0, "--limit", help="Papers to fetch in total (0 = all)"),
+    paper_id: list[str] = typer.Option(
+        [], "--paper-id", help="Only this paper (repeatable)"),
+    ids_file: str | None = typer.Option(
+        None, "--ids-file", help="Only the paper ids in this file (one per line)"),
+    parallel: int = typer.Option(4, "--parallel", help="Downloads at the same time"),
+    retry_failed: bool = typer.Option(False, "--retry-failed", help="Try failed papers again"),
+    data_dir: str | None = typer.Option(None, "--data-dir", help="Data directory"),
+) -> None:
+    """Download open-access full texts ahead of the extraction (XML and PDFs, kept on disk)."""
+    import signal
+
+    settings = load_settings()
+    db_path = _db_path(settings, data_dir)
+    _require_db(db_path)
+    data = Path(db_path).parent
+    control = RunControl(data / "fulltext_work")
+    ids = list(paper_id)
+    if ids_file:
+        ids += [line.strip() for line in Path(ids_file).read_text().splitlines()
+                if line.strip() and not line.startswith("#")]
+    email = _unpaywall_email()
+
+    def make_access() -> AccessChecker:
+        access = AccessChecker(settings.extract.libraries, unpaywall_email=email)
+        access.xml_dir = data / "fulltext_xml"
+        return access
+
+    def on_sigint(signum: int, frame: Any) -> None:
+        if control.interrupted:
+            raise KeyboardInterrupt
+        control.interrupted = True
+        typer.echo("\nStopping after the current batch (Ctrl+C again to abort now) ...")
+
+    signal.signal(signal.SIGINT, on_sigint)
+    control.clear_stop()
+    con = _connect_or_explain(db_path, control)
+    try:
+        t = time.time()
+        result = run_fetch(con, collection, make_access, data / "pdfs", control, limit=limit,
+                           ids=ids or None, parallel=parallel, retry_failed=retry_failed,
+                           echo=typer.echo)
+        n = result.fetched + result.failed
+        if n:
+            sec = time.time() - t
+            typer.echo(f"Fetched {result.fetched} full texts, {result.failed} failed, in "
+                       f"{sec / 60:.1f} min ({sec / n:.1f} s per paper).")
+        _echo_fetch(fetch_summary(con, collection, settings.extract.max_fulltext_chars,
+                                  settings.extract.ollama_num_predict))
+    finally:
+        con.close()
+    if result.paused:
+        control.clear_stop()
+        typer.echo(f"Paused: {result.paused}. Continue with `arxiv-walker fulltext fetch`.")
+
+
+def _echo_fetch(summary: dict[str, Any]) -> None:
+    if not summary["fetched"]:
+        return
+    typer.echo(f"\nFetched full texts: {summary['fetched']}")
+    for (source, status), n in sorted(summary["by_status"].items()):
+        typer.echo(f"  {source:10} {status:7} {n:7}")
+    if not summary["ok"]:
+        return
+    c = summary["chars"]
+    typer.echo(f"Text length in characters: median {c['median']:,}, 90 % up to {c['p90']:,}, "
+               f"99 % up to {c['p99']:,}, longest {c['max']:,}")
+    typer.echo(f"Longer than max_fulltext_chars (would be errors): {summary['over_max_chars']}")
+    typer.echo("Papers that fit into an Ollama context (prompt + text + answer):")
+    for ctx, n in summary["fits_context"].items():
+        typer.echo(f"  num_ctx {ctx:7,}: {n:6} of {summary['ok']} ({n / summary['ok']:.1%})")
+
+
+@fulltext_app.command("stats")
+def fulltext_stats(
+    collection: str = typer.Option("eeg_biomarker_jev", "--collection", help="Collection"),
+    data_dir: str | None = typer.Option(None, "--data-dir", help="Data directory"),
+) -> None:
+    """Papers per full-text route and access status, and lengths of fetched texts."""
+    settings = load_settings()
+    db_path = _db_path(settings, data_dir)
+    _require_db(db_path)
+    control = RunControl(Path(db_path).parent / "fulltext_work")
+    con = _connect_or_explain(db_path, control, read_only=True)
+    try:
+        _echo_access(access_summary(con, collection))
+        _echo_fetch(fetch_summary(con, collection, settings.extract.max_fulltext_chars,
+                                  settings.extract.ollama_num_predict))
+    finally:
+        con.close()
+
+
+@fulltext_app.command("pause")
+def fulltext_pause(
+    data_dir: str | None = typer.Option(None, "--data-dir", help="Data directory"),
+) -> None:
+    """Ask a running `fulltext check` or `fulltext fetch` to stop after the current batch."""
+    settings = load_settings()
+    db_path = _db_path(settings, data_dir)
+    RunControl(Path(db_path).parent / "fulltext_work").request_stop()
+    typer.echo("Stop requested; the check stops after the current batch.")
+
+
 extract_app = typer.Typer(
     no_args_is_help=True,
     help="Extract biomarkers from the collection papers (Jev + Claude Code).",
 )
 app.add_typer(extract_app, name="extract")
+
+
+def _make_extractor(settings: Settings, control: RunControl, extractor: str | None,
+                    model: str | None, url: str | None = None,
+                    num_ctx: int | None = None) -> ClaudeCLI | OllamaBackend:
+    cfg = settings.extract
+    kind = extractor or cfg.extractor
+    if kind == "ollama":
+        return OllamaBackend(
+            url=url or cfg.ollama_url, model=model or cfg.ollama_model,
+            num_ctx=num_ctx or cfg.ollama_num_ctx, num_predict=cfg.ollama_num_predict,
+            temperature=cfg.ollama_temperature, seed=cfg.ollama_seed, think=cfg.ollama_think,
+        )
+    if kind != "claude":
+        typer.echo(f"Error: unknown extractor '{kind}' (use claude or ollama)", err=True)
+        raise typer.Exit(1)
+    return ClaudeCLI(control.work_dir, model=model or cfg.claude_model,
+                     claude_bin=cfg.claude_bin, timeout_sec=cfg.claude_timeout_sec)
 
 
 def _extract_context(settings: Settings, data_dir: str | None) -> tuple[str, Path, RunControl]:
@@ -499,9 +874,9 @@ def _connect_or_explain(db_path: str, control: RunControl, read_only: bool = Fal
         return connect(db_path, read_only=read_only)
     except duckdb.IOException:
         typer.echo(
-            "Error: the database is in use, probably by a running `arxiv-walker extract run` "
-            "(DuckDB allows one writer). Use `arxiv-walker extract status` or "
-            "`arxiv-walker extract pause`.",
+            "Error: the database is in use, probably by a running `extract run`, `screen run` "
+            "or `fulltext check` (DuckDB allows one writer). Wait for it, or stop it with "
+            "`arxiv-walker extract|screen|fulltext pause`.",
             err=True,
         )
         raise typer.Exit(1)
@@ -511,7 +886,12 @@ def _connect_or_explain(db_path: str, control: RunControl, read_only: bool = Fal
 def extract_run(
     limit: int = typer.Option(50, "--limit", help="Relevant papers to extract in total (0 = all)"),
     seed: int = typer.Option(1, "--seed", help="Seed of the random paper order"),
-    model: str | None = typer.Option(None, "--model", help="Claude model (opus, sonnet, haiku)"),
+    model: str | None = typer.Option(
+        None, "--model", help="Extraction model (Claude: opus, sonnet, haiku; Ollama: name)"),
+    extractor: str | None = typer.Option(
+        None, "--extractor", help="claude or ollama (default: extract.extractor)"),
+    num_ctx: int | None = typer.Option(
+        None, "--num-ctx", help="Ollama context in tokens (default: extract.ollama_num_ctx)"),
     backend: str | None = typer.Option(None, "--backend", help="Jev backend (jev or mock)"),
     retry_errors: bool = typer.Option(False, "--retry-errors", help="Retry failed papers"),
     wait_for_reset: bool = typer.Option(
@@ -526,10 +906,7 @@ def extract_run(
     db_path, data, control = _extract_context(settings, data_dir)
     engine = _make_engine(settings, backend)
     cfg = settings.extract
-    claude = ClaudeCLI(
-        control.work_dir, model=model or cfg.claude_model, claude_bin=cfg.claude_bin,
-        timeout_sec=cfg.claude_timeout_sec,
-    )
+    claude = _make_extractor(settings, control, extractor, model, num_ctx=num_ctx)
     email = os.environ.get("UNPAYWALL_EMAIL") or os.environ.get("NCBI_EMAIL") or ""
     if not email:
         typer.echo("Note: UNPAYWALL_EMAIL is not set, the open-access check uses Europe PMC "
@@ -674,17 +1051,156 @@ def extract_todo_pdfs(
 @extract_app.command("export")
 def extract_export(
     xlsx: str = typer.Option(..., "--xlsx", help="Excel file to write"),
+    vocabulary: bool = typer.Option(
+        True, "--vocabulary/--no-vocabulary",
+        help="Build canonical names and the process hierarchy (Claude) before the export",
+    ),
+    model: str | None = typer.Option(None, "--model", help="Claude model for the vocabulary"),
     data_dir: str | None = typer.Option(None, "--data-dir", help="Data directory"),
 ) -> None:
-    """Write Biomarkers, Papers, Vocabulary, Process hierarchy and Projects to Excel."""
+    """Build the vocabulary, then write Biomarkers, Papers, Vocabulary, Process hierarchy and
+    Projects to Excel."""
     settings = load_settings()
     db_path, _, control = _extract_context(settings, data_dir)
-    con = _connect_or_explain(db_path, control, read_only=True)
+    con = _connect_or_explain(db_path, control, read_only=not vocabulary)
     try:
+        if vocabulary:
+            create_extract_schema(con)
+            _build_vocabulary(con, settings, control, model, exit_on_pause=False)
         counts = export_xlsx(con, Path(xlsx))
     finally:
         con.close()
     typer.echo(f"Written {xlsx}: " + ", ".join(f"{k} {v}" for k, v in counts.items()))
+
+
+def _build_vocabulary(con, settings: Settings, control: RunControl, model: str | None,
+                      exit_on_pause: bool) -> None:
+    cfg = settings.extract
+    claude = ClaudeCLI(control.work_dir, model=model or cfg.claude_model,
+                       claude_bin=cfg.claude_bin, timeout_sec=cfg.claude_timeout_sec)
+    typer.echo("Building canonical names and process hierarchy (only new names go to Claude)...")
+    start = time.monotonic()
+    try:
+        names, processes = build_all(con, claude)
+    except ClaudeUnavailableError as e:
+        log_usage(con, None, "vocabulary", time.monotonic() - start, claude.pop_calls())
+        if exit_on_pause:
+            typer.echo(f"Paused: {e}. Run the command again later; finished batches are kept.")
+            raise typer.Exit(1)
+        typer.echo(f"Warning: vocabulary incomplete ({e}). Exporting what is built so far; "
+                   "run the export again later to complete it.", err=True)
+        return
+    log_usage(con, None, "vocabulary", time.monotonic() - start, claude.pop_calls())
+    typer.echo(f"Mapped {names} new biomarker names and {processes} new processes.")
+
+
+@extract_app.command("compare")
+def extract_compare(
+    xlsx: str = typer.Option(..., "--xlsx", help="Excel file with the comparison"),
+    extractor: str = typer.Option("ollama", "--extractor", help="Model to compare: ollama"),
+    model: str | None = typer.Option(None, "--model", help="Model name (default: config)"),
+    url: str | None = typer.Option(None, "--url", help="Ollama URL, e.g. http://100.x.y.z:11434"),
+    name: str | None = typer.Option(None, "--name", help="Run name (default: model name)"),
+    num_ctx: int | None = typer.Option(
+        None, "--num-ctx", help="Ollama context in tokens (default: extract.ollama_num_ctx)"),
+    limit: int = typer.Option(0, "--limit", help="Papers to compare (0 = all Claude papers)"),
+    export_only: bool = typer.Option(False, "--export-only", help="Only write the Excel file"),
+    data_dir: str | None = typer.Option(None, "--data-dir", help="Data directory"),
+) -> None:
+    """Extract the Claude-extracted papers with another model and compare both in Excel."""
+    import signal
+
+    settings = load_settings()
+    db_path, data, control = _extract_context(settings, data_dir)
+    other = _make_extractor(settings, control, extractor, model, url, num_ctx)
+    run = name or other.model
+    con = _connect_or_explain(db_path, control)
+    try:
+        if not export_only:
+            def on_sigint(signum: int, frame: Any) -> None:
+                if control.interrupted:
+                    raise KeyboardInterrupt
+                control.interrupted = True
+                typer.echo("\nStopping after the current paper ...")
+
+            signal.signal(signal.SIGINT, on_sigint)
+            control.clear_stop()
+            email = os.environ.get("UNPAYWALL_EMAIL") or ""
+            pipeline = ExtractionPipeline(
+                con, settings, _make_engine(settings, "mock"), other,
+                AccessChecker(settings.extract.libraries, unpaywall_email=email),
+                control, data, echo=typer.echo,
+            )
+
+            def text_for(pid: str) -> tuple[str, str]:
+                _, text, basis = pipeline.paper_text(pid)
+                return text, basis
+
+            typer.echo(f"Comparing with {other.version_tag} (run '{run}') ...")
+            result = run_compare(con, run, other, text_for, control, limit, echo=typer.echo)
+            typer.echo(f"Done this run: {result.done}; errors: {len(result.errors)}")
+            if result.paused:
+                typer.echo(f"Paused: {result.paused}")
+        totals = export_compare(con, run, Path(xlsx))
+    finally:
+        con.close()
+    typer.echo(f"Written {xlsx}")
+    for t in totals:
+        typer.echo(f"  {t['metric']}: {t['value']}")
+
+
+@extract_app.command("usage")
+def extract_usage(
+    data_dir: str | None = typer.Option(None, "--data-dir", help="Data directory"),
+) -> None:
+    """Measured time, Claude tokens, limit utilization and Jev requests, extrapolated."""
+    settings = load_settings()
+    db_path, _, control = _extract_context(settings, data_dir)
+    con = _connect_or_explain(db_path, control, read_only=True)
+    try:
+        total = len(candidate_papers(con, settings.extract.collections))
+        u = usage_summary(con, total)
+        vocab = con.execute(
+            "SELECT COUNT(*), SUM(claude_calls), SUM(input_tokens + cache_creation_tokens "
+            "+ cache_read_tokens), SUM(output_tokens), SUM(cost_usd), SUM(wall_ms) "
+            "FROM extract_usage WHERE step = 'vocabulary'").fetchone()
+    finally:
+        con.close()
+    if not u["extracted"]:
+        typer.echo("No measured extraction yet; run `extract run --limit 50` first.")
+        return
+    t = u["tokens_per_paper"]
+    pct = lambda v: "n/a" if v is None else f"{v * 100:.2f} %"  # noqa: E731
+    typer.echo(
+        f"Measured: {u['extracted']} papers extracted; triage kept {u['selected']} of "
+        f"{u['triaged']} ({u['pass_rate']:.0%}).\n"
+        f"Per paper: {u['sec_per_paper']:.0f} s ("
+        + ", ".join(f"{k} {v:.0f} s" for k, v in u["sec_per_step"].items()) + "), "
+        f"{u['claude_calls_per_paper']:.2f} Claude calls\n"
+        f"Tokens per paper: input {t['input']:,.0f}, cache write {t['cache_creation']:,.0f}, "
+        f"cache read {t['cache_read']:,.0f}, output {t['output']:,.0f}; "
+        f"API-equivalent cost ${u['cost_usd_per_paper']:.3f}\n"
+        f"Jev requests per paper: fields {u['jev_calls_per_paper']['fields']:.2f}, triage "
+        f"{u['jev_calls_per_paper']['triage']:.2f}; questions so far {u['jev_questions']}\n"
+        f"Limit use per paper: 5-hour window {pct(u['util_per_paper']['five_hour'])}, week "
+        f"{pct(u['util_per_paper']['seven_day'])} (now {pct(u['util_now']['five_hour'])} / "
+        f"{pct(u['util_now']['seven_day'])})"
+    )
+    if vocab[0]:
+        typer.echo(f"Vocabulary: {vocab[1]} Claude calls, {vocab[2]:,} input / {vocab[3]:,} "
+                   f"output tokens, ${vocab[4]:.2f}, {vocab[5] / 1000:.0f} s")
+    rem = u["remaining_papers"]
+    typer.echo(
+        f"\nExtrapolation for {u['total_candidates']} candidates (~{rem:,.0f} papers left to "
+        f"extract): {u['hours_without_limits']:.0f} h without limits "
+        f"({u['papers_per_hour']:.0f} papers/h)"
+    )
+    if u["hours_with_limits"]:
+        typer.echo(
+            f"With the 5-hour and weekly limits (whole plan used for this run): "
+            f"{u['papers_per_hour_with_limits']:.1f} papers/h, {u['hours_with_limits']:.0f} h "
+            f"= {u['hours_with_limits'] / 24:.1f} days"
+        )
 
 
 @extract_app.command("import")
@@ -712,21 +1228,12 @@ def extract_vocabulary(
     """Build canonical biomarker names and the two-level process hierarchy (Claude)."""
     settings = load_settings()
     db_path, _, control = _extract_context(settings, data_dir)
-    cfg = settings.extract
-    claude = ClaudeCLI(control.work_dir, model=model or cfg.claude_model,
-                       claude_bin=cfg.claude_bin, timeout_sec=cfg.claude_timeout_sec)
     con = _connect_or_explain(db_path, control)
     try:
         create_extract_schema(con)
-        try:
-            names = build_vocabulary(con, claude)
-            processes = build_process_hierarchy(con, claude)
-        except ClaudeUnavailableError as e:
-            typer.echo(f"Paused: {e}. Run the command again later; finished batches are kept.")
-            raise typer.Exit(1)
+        _build_vocabulary(con, settings, control, model, exit_on_pause=True)
     finally:
         con.close()
-    typer.echo(f"Mapped {names} new biomarker names and {processes} new processes.")
 
 
 if __name__ == "__main__":

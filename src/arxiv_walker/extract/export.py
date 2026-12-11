@@ -8,9 +8,12 @@ from typing import Any
 
 import duckdb
 from openpyxl import Workbook, load_workbook
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Font
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
+
+from arxiv_walker.extract.schema import display_name
 
 YES_NO = '"no,yes"'
 
@@ -18,18 +21,22 @@ PAPER_COLUMNS = [
     "paper_id", "first_author", "authors", "title", "year", "journal", "doi", "link",
     "is_review", "is_review_conf", "covariates_checked", "covariates_checked_conf",
     "covariates", "paradigm", "paradigm_conf", "fulltext_access", "access_url",
-    "analysis_basis", "duplicates", "n_biomarkers", "extraction_version", "verified", "notes",
+    "analysis_basis", "text_chars", "duplicates", "n_biomarkers", "extraction_version",
+    "verified", "notes",
 ]
 
 BIOMARKER_COLUMNS = [
     "paper_id", "finding_idx", "first_author", "year", "title", "doi", "link",
-    "biomarker", "canonical_name", "aliases", "calculation", "biomarker_property",
+    "display_name", "biomarker", "computed_on", "band_or_component", "region", "condition",
+    "canonical_name", "aliases",
+    "calculation", "biomarker_property",
     "signal_domain", "signal_domain_conf", "use_case", "condition_category", "condition_conf",
     "biomarker_role", "effect_size_performance", "physiological_interpretation",
     "physiological_interpretation_provenance", "direction", "direction_conf",
     "higher_order_physiological_process", "cognitive_process", "cognitive_process_provenance",
     "higher_order_cognitive_process", "associated_symptoms", "associated_symptoms_provenance",
-    "evidence_quote", "claude_confidence", "paradigm", "covariates", "is_review",
+    "evidence_quote", "quote_in_text", "cites_other_work", "without_result",
+    "claude_confidence", "paradigm", "covariates", "is_review",
     "analysis_basis", "extraction_version", "verified", "notes",
 ]
 
@@ -93,7 +100,7 @@ def collect(con: duckdb.DuckDBPyConnection) -> dict[str, list[dict[str, Any]]]:
         SELECT e.paper_id, p.authors_json, p.title, year(p.submitted_at), p.journal_ref, p.doi,
                p.pmid, p.pmcid, e.is_review_p, e.covariates_checked_p, e.covariates, e.paradigm,
                e.paradigm_conf, e.fulltext_access, e.access_url, e.analysis_basis,
-               e.extraction_version, e.verified, e.notes,
+               e.extraction_version, e.verified, e.notes, e.text_chars,
                (SELECT string_agg(d.paper_id, '; ') FROM extract_papers d
                 WHERE d.duplicate_of = e.paper_id),
                (SELECT COUNT(*) FROM extract_findings f WHERE f.paper_id = e.paper_id)
@@ -108,7 +115,7 @@ def collect(con: duckdb.DuckDBPyConnection) -> dict[str, list[dict[str, Any]]]:
     by_id: dict[str, dict[str, Any]] = {}
     for (pid, authors_json, title, year, journal, doi, pmid, pmcid, review_p, cov_p, cov,
          paradigm, paradigm_conf, access, access_url, basis, version, verified, notes,
-         dups, n) in papers:
+         text_chars, dups, n) in papers:
         first, authors = _authors(authors_json)
         row = {
             "paper_id": pid, "first_author": first, "authors": authors, "title": title,
@@ -119,6 +126,7 @@ def collect(con: duckdb.DuckDBPyConnection) -> dict[str, list[dict[str, Any]]]:
             "covariates": cov or "", "paradigm": paradigm or "",
             "paradigm_conf": _conf(paradigm_conf), "fulltext_access": access or "",
             "access_url": access_url or "", "analysis_basis": basis or "",
+            "text_chars": text_chars,
             "duplicates": dups or "", "n_biomarkers": n, "extraction_version": version or "",
             "verified": verified or "no", "notes": notes or "",
         }
@@ -143,6 +151,7 @@ def collect(con: duckdb.DuckDBPyConnection) -> dict[str, list[dict[str, Any]]]:
         row = {c: paper[c] for c in ("first_author", "year", "title", "doi", "link",
                                      "paradigm", "covariates", "is_review", "analysis_basis")}
         row.update({c: f.get(c) for c in BIOMARKER_COLUMNS if c in f})
+        row["display_name"] = display_name(f)
         row["canonical_name"] = alias_map.get(f["biomarker"], "")
         # The agreed hierarchy wins over Claude's own suggestion.
         row["higher_order_cognitive_process"] = hierarchy.get(
@@ -176,13 +185,18 @@ def collect(con: duckdb.DuckDBPyConnection) -> dict[str, list[dict[str, Any]]]:
             "Process hierarchy": hier, "Projects": projects}
 
 
+def cell_value(value: Any) -> Any:
+    """Excel refuses control characters, e.g. from "\\beta" written into JSON unescaped."""
+    return ILLEGAL_CHARACTERS_RE.sub("", value) if isinstance(value, str) else value
+
+
 def _write_sheet(wb: Workbook, name: str, columns: list[str], rows: list[dict[str, Any]]) -> Any:
     ws = wb.create_sheet(name)
     ws.append(columns)
     for cell in ws[1]:
         cell.font = Font(bold=True)
     for row in rows:
-        ws.append([row.get(c) for c in columns])
+        ws.append([cell_value(row.get(c)) for c in columns])
     ws.freeze_panes = "B2" if name in ("Biomarkers", "Papers") else "A2"
     if rows:
         ws.auto_filter.ref = ws.dimensions
