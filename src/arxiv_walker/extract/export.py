@@ -13,6 +13,7 @@ from openpyxl.styles import Font
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
+from arxiv_walker.extract.pipeline import NO_FULLTEXT
 from arxiv_walker.extract.schema import display_name
 
 YES_NO = '"no,yes"'
@@ -105,11 +106,11 @@ def collect(con: duckdb.DuckDBPyConnection) -> dict[str, list[dict[str, Any]]]:
                 WHERE d.duplicate_of = e.paper_id),
                (SELECT COUNT(*) FROM extract_findings f WHERE f.paper_id = e.paper_id)
         FROM extract_papers e JOIN papers p ON p.paper_id = e.paper_id
-        WHERE e.selected AND EXISTS (
+        WHERE e.selected AND (e.analysis_basis = ? OR EXISTS (
             SELECT 1 FROM extract_jobs j WHERE j.paper_id = e.paper_id
-            AND j.step = 'claude' AND j.status = 'done')
+            AND j.step = 'claude' AND j.status = 'done'))
         ORDER BY e.sample_rank
-        """
+        """, [NO_FULLTEXT]
     ).fetchall()
     paper_rows: list[dict[str, Any]] = []
     by_id: dict[str, dict[str, Any]] = {}

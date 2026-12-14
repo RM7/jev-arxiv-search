@@ -51,6 +51,7 @@ from arxiv_walker.extract.schema import (
     json_schema,
     unique_findings,
 )
+from arxiv_walker.extract.vocabulary import build_vocabulary
 
 logger = logging.getLogger(__name__)
 
@@ -85,8 +86,13 @@ class CountingEngine:
         return self.calls - mark[0], self.questions - mark[1]
 
 
+# analysis_basis of a paper without full text; the abstract alone is never analyzed.
+NO_FULLTEXT = "no full text (not analyzed)"
+
+
 class FulltextMissingError(Exception):
-    """A full text exists but could not be fetched now; the paper is retried later."""
+    """No full text for the paper; it is marked as not analyzed (and retried with
+    --retry-errors, e.g. when the full text was only temporarily away)."""
 
 
 class FulltextTooLongError(ClaudeError):
@@ -133,7 +139,10 @@ class ExtractionPipeline:
         control: RunControl,
         data_dir: Path,
         echo: Callable[[str], None] = print,
+        vocabulary: tuple[Any, int] | None = None,
     ) -> None:
+        """`vocabulary`: model and batch size that map new biomarker names every
+        `extract.vocabulary_every` papers; None leaves that to the export."""
         self.con = con
         self.settings = settings
         self.cfg = settings.extract
@@ -145,6 +154,7 @@ class ExtractionPipeline:
         if self.access.xml_dir is None:
             self.access.xml_dir = data_dir / "fulltext_xml"
         self.echo = echo
+        self.vocabulary = vocabulary
         self.system_prompt = extraction_prompt(claude.list_first)
         self.schema = json_schema(claude.list_first)
         create_extract_schema(con)
@@ -362,11 +372,24 @@ class ExtractionPipeline:
         route = self.con.execute(
             "SELECT route FROM paper_access WHERE paper_id = ?", [paper["paper_id"]]
         ).fetchone()
-        if basis == "abstract" and route and route[0] in RETRIEVABLE:
-            # Do not spend Claude on the abstract when the full text is only temporarily away.
-            message = f"full text ({route[0]}) not retrievable right now"
+        if basis == "abstract":
+            if route and route[0] in RETRIEVABLE:
+                message = f"full text ({route[0]}) not retrievable right now"
+            else:
+                message = "no full text"
+            # Findings of an earlier extraction would no longer match the marking.
+            self.con.execute(
+                "INSERT INTO extract_findings_history BY NAME "
+                "SELECT *, now() AS replaced_at FROM extract_findings WHERE paper_id = ?",
+                [paper["paper_id"]],
+            )
+            self.con.execute("DELETE FROM extract_findings WHERE paper_id = ?",
+                             [paper["paper_id"]])
+            self.con.execute(
+                "UPDATE extract_papers SET analysis_basis = ?, extraction_version = NULL "
+                "WHERE paper_id = ?", [NO_FULLTEXT, paper["paper_id"]])
             set_status(self.con, paper["paper_id"], "claude", "error", message)
-            self.echo(f"  {message}; retry later with --retry-errors")
+            self.echo(f"  {message}: not analyzed; --retry-errors tries again")
             raise FulltextMissingError(message)
         try:
             self._check_length(paper["paper_id"], text)
@@ -459,6 +482,20 @@ class ExtractionPipeline:
         log_usage(self.con, paper["paper_id"], "jev_fields", time.monotonic() - start,
                   jev=self.engine.since(mark))
 
+    def _step_vocabulary(self) -> None:
+        """Map the biomarker names not mapped yet; a failure never stops the extraction."""
+        model, batch = self.vocabulary
+        self.echo(f"Mapping new biomarker names with {model.version_tag} ...")
+        start = time.monotonic()
+        try:
+            n = build_vocabulary(self.con, model, batch,
+                                 warn=lambda s: self.echo(f"  Warning: {s}; sent again next time."))
+            self.echo(f"  {n} new biomarker names mapped.")
+        except ClaudeError as e:
+            self.echo(f"  Names not mapped now ({e}); the next time maps them.")
+        finally:
+            log_usage(self.con, None, "vocabulary", time.monotonic() - start, model.pop_calls())
+
     async def _process(self, paper: dict[str, Any]) -> bool:
         """Run the missing steps of one paper; False if Claude failed for it."""
         done = done_steps(self.con, paper["paper_id"])
@@ -523,6 +560,9 @@ class ExtractionPipeline:
                 self.echo(f"[{i}/{len(todo)}] {paper['paper_id']}  {paper['title'][:80]}")
                 if await self._process(paper):
                     result.completed += 1
+                    every = self.cfg.vocabulary_every
+                    if self.vocabulary and every and result.completed % every == 0:
+                        self._step_vocabulary()
                 else:
                     result.errors.append(paper["paper_id"])
                 self._progress(stage="extract", current=paper["paper_id"],
@@ -530,6 +570,9 @@ class ExtractionPipeline:
         except PipelinePausedError as e:
             result.paused, result.reset = e.reason, e.reset
         finally:
+            every = self.cfg.vocabulary_every
+            if self.vocabulary and every and result.completed % every:
+                self._step_vocabulary()
             self.control.write_progress(
                 running=False, paused=result.paused, reset=result.reset,
                 selected=self._selected_count(), completed_this_run=result.completed,

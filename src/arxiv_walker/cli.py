@@ -32,8 +32,9 @@ from arxiv_walker.extract.jobs import (
     usage_summary,
 )
 from arxiv_walker.extract.ollama_backend import OllamaBackend
-from arxiv_walker.extract.pipeline import ExtractionPipeline, run_pipeline
-from arxiv_walker.extract.vocabulary import build_all
+from arxiv_walker.extract.pipeline import NO_FULLTEXT, ExtractionPipeline, run_pipeline
+from arxiv_walker.extract.vocabulary import BATCH as VOCABULARY_BATCH
+from arxiv_walker.extract.vocabulary import build_all, check_vocabulary
 from arxiv_walker.index.fts import build_fts_index
 from arxiv_walker.index.metadata import MetadataStore
 from arxiv_walker.index.taxonomy import build_collection_subtree, build_tree
@@ -922,11 +923,16 @@ def extract_run(
     signal.signal(signal.SIGINT, on_sigint)
     control.clear_stop()
 
+    vocabulary = None
+    if cfg.vocabulary_every and cfg.vocabulary_model != "none":
+        vocabulary = _vocabulary_model(settings, control, cfg.vocabulary_model, None, None)
+
     while True:
         con = _connect_or_explain(db_path, control)
         try:
             pipeline = ExtractionPipeline(
-                con, settings, engine, claude, access, control, data, echo=typer.echo
+                con, settings, engine, claude, access, control, data, echo=typer.echo,
+                vocabulary=vocabulary,
             )
             result = run_pipeline(pipeline, limit, seed, retry_errors)
         finally:
@@ -1033,10 +1039,10 @@ def extract_todo_pdfs(
             SELECT e.paper_id, p.doi, p.title, e.fulltext_access, e.access_url
             FROM extract_papers e JOIN papers p USING (paper_id)
             WHERE e.selected AND e.fulltext_access LIKE 'licensed%'
-              AND coalesce(e.analysis_basis, 'abstract') = 'abstract'
+              AND coalesce(e.analysis_basis, 'abstract') IN ('abstract', ?)
               AND e.paper_id NOT IN (SELECT paper_id FROM extract_pdfs WHERE paper_id IS NOT NULL)
             ORDER BY e.sample_rank
-            """
+            """, [NO_FULLTEXT]
         ).fetchall()
     finally:
         con.close()
@@ -1051,47 +1057,62 @@ def extract_todo_pdfs(
 @extract_app.command("export")
 def extract_export(
     xlsx: str = typer.Option(..., "--xlsx", help="Excel file to write"),
-    vocabulary: bool = typer.Option(
-        True, "--vocabulary/--no-vocabulary",
-        help="Build canonical names and the process hierarchy (Claude) before the export",
+    vocabulary: str | None = typer.Option(
+        None, "--vocabulary",
+        help="Model for names not mapped yet: claude, ollama or none (default: config)",
     ),
-    model: str | None = typer.Option(None, "--model", help="Claude model for the vocabulary"),
+    no_vocabulary: bool = typer.Option(
+        False, "--no-vocabulary", help="Same as --vocabulary none: only stored mappings"),
+    model: str | None = typer.Option(None, "--model", help="Model name (default: config)"),
+    url: str | None = typer.Option(None, "--url", help="Ollama URL, e.g. http://100.x.y.z:11434"),
     data_dir: str | None = typer.Option(None, "--data-dir", help="Data directory"),
 ) -> None:
-    """Build the vocabulary, then write Biomarkers, Papers, Vocabulary, Process hierarchy and
-    Projects to Excel."""
+    """Map new biomarker names and processes, then write Biomarkers, Papers, Vocabulary,
+    Process hierarchy and Projects to Excel. Stored mappings are reused without any model."""
     settings = load_settings()
+    kind = "none" if no_vocabulary else (vocabulary or settings.extract.vocabulary_model)
     db_path, _, control = _extract_context(settings, data_dir)
-    con = _connect_or_explain(db_path, control, read_only=not vocabulary)
+    con = _connect_or_explain(db_path, control, read_only=kind == "none")
     try:
-        if vocabulary:
+        if kind != "none":
             create_extract_schema(con)
-            _build_vocabulary(con, settings, control, model, exit_on_pause=False)
+            _build_vocabulary(con, settings, control, kind, model, url, exit_on_pause=False)
         counts = export_xlsx(con, Path(xlsx))
     finally:
         con.close()
     typer.echo(f"Written {xlsx}: " + ", ".join(f"{k} {v}" for k, v in counts.items()))
 
 
-def _build_vocabulary(con, settings: Settings, control: RunControl, model: str | None,
-                      exit_on_pause: bool) -> None:
-    cfg = settings.extract
-    claude = ClaudeCLI(control.work_dir, model=model or cfg.claude_model,
-                       claude_bin=cfg.claude_bin, timeout_sec=cfg.claude_timeout_sec)
-    typer.echo("Building canonical names and process hierarchy (only new names go to Claude)...")
+def _vocabulary_model(settings: Settings, control: RunControl, kind: str, model: str | None,
+                      url: str | None) -> tuple[ClaudeCLI | OllamaBackend, int]:
+    """The model for names and processes, with its batch size."""
+    backend = _make_extractor(settings, control, kind, model, url)
+    batch = settings.extract.ollama_vocabulary_batch if kind == "ollama" else VOCABULARY_BATCH
+    return backend, batch
+
+
+def _build_vocabulary(con, settings: Settings, control: RunControl, kind: str,
+                      model: str | None, url: str | None, exit_on_pause: bool) -> None:
+    backend, batch = _vocabulary_model(settings, control, kind, model, url)
+    typer.echo(f"Mapping new biomarker names and processes with {backend.version_tag} "
+               "(stored mappings are reused) ...")
     start = time.monotonic()
+
+    def warn(message: str) -> None:
+        typer.echo(f"Warning: {message}; sent again next time.", err=True)
+
     try:
-        names, processes = build_all(con, claude)
+        names, processes = build_all(con, backend, batch, warn)
     except ClaudeUnavailableError as e:
-        log_usage(con, None, "vocabulary", time.monotonic() - start, claude.pop_calls())
+        log_usage(con, None, "vocabulary", time.monotonic() - start, backend.pop_calls())
         if exit_on_pause:
             typer.echo(f"Paused: {e}. Run the command again later; finished batches are kept.")
             raise typer.Exit(1)
         typer.echo(f"Warning: vocabulary incomplete ({e}). Exporting what is built so far; "
                    "run the export again later to complete it.", err=True)
         return
-    log_usage(con, None, "vocabulary", time.monotonic() - start, claude.pop_calls())
-    typer.echo(f"Mapped {names} new biomarker names and {processes} new processes.")
+    log_usage(con, None, "vocabulary", time.monotonic() - start, backend.pop_calls())
+    typer.echo(f"{names} new biomarker names and {processes} new processes sent to the model.")
 
 
 @extract_app.command("compare")
@@ -1222,18 +1243,54 @@ def extract_import(
 
 @extract_app.command("vocabulary")
 def extract_vocabulary(
-    model: str | None = typer.Option(None, "--model", help="Claude model"),
+    backend_kind: str | None = typer.Option(
+        None, "--backend", help="claude or ollama (default: extract.vocabulary_model)"),
+    model: str | None = typer.Option(None, "--model", help="Model name (default: config)"),
+    url: str | None = typer.Option(None, "--url", help="Ollama URL, e.g. http://100.x.y.z:11434"),
+    check: str | None = typer.Option(
+        None, "--check",
+        help="Map the stored names again and write stored vs. answer to this CSV; "
+             "nothing in the database changes"),
+    limit: int = typer.Option(0, "--limit", help="With --check: names per type (0 = all)"),
     data_dir: str | None = typer.Option(None, "--data-dir", help="Data directory"),
 ) -> None:
-    """Build canonical biomarker names and the two-level process hierarchy (Claude)."""
+    """Build canonical biomarker names and the two-level process hierarchy, or check how a
+    model maps the stored ones (--check)."""
+    import csv
+
     settings = load_settings()
+    kind = backend_kind or settings.extract.vocabulary_model
+    if kind == "none":
+        kind = "claude"
     db_path, _, control = _extract_context(settings, data_dir)
-    con = _connect_or_explain(db_path, control)
+    con = _connect_or_explain(db_path, control, read_only=bool(check))
     try:
-        create_extract_schema(con)
-        _build_vocabulary(con, settings, control, model, exit_on_pause=True)
+        if not check:
+            create_extract_schema(con)
+            _build_vocabulary(con, settings, control, kind, model, url, exit_on_pause=True)
+            return
+        backend, batch = _vocabulary_model(settings, control, kind, model, url)
+        typer.echo(f"Mapping the stored names again with {backend.version_tag} ...")
+        try:
+            rows = check_vocabulary(con, backend, batch, limit,
+                                    warn=lambda s: typer.echo(f"Warning: {s}", err=True))
+        except ClaudeUnavailableError as e:
+            typer.echo(f"Error: {e}", err=True)
+            raise typer.Exit(1) from e
     finally:
         con.close()
+    with open(check, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=["type", "name", "stored", "answer", "same"])
+        w.writeheader()
+        w.writerows(rows)
+    for t in ("biomarker", "cognitive", "physiological"):
+        part = [r for r in rows if r["type"] == t]
+        if part:
+            same = sum(r["same"] == "yes" for r in part)
+            missing = sum(not r["answer"] for r in part)
+            typer.echo(f"{t}: {same}/{len(part)} as stored ({same / len(part):.0%}), "
+                       f"{missing} without answer")
+    typer.echo(f"Written {check}")
 
 
 if __name__ == "__main__":

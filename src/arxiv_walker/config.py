@@ -48,7 +48,8 @@ class ExtractConfig(BaseModel):
     claude_model: str = "sonnet"
     claude_timeout_sec: int = 600
     # Extraction model: "claude" (Claude Code CLI) or "ollama" (local model, e.g. via Tailscale).
-    extractor: str = "claude"
+    # Gemma extracts; Claude's quota goes only to the biomarker names (see vocabulary_every).
+    extractor: str = "ollama"
     ollama_url: str = "http://localhost:11434"
     ollama_model: str = "gemma4:26b"
     # Context must hold prompt, schema, full text and answer; a paper that does not fit is
@@ -59,6 +60,13 @@ class ExtractConfig(BaseModel):
     ollama_temperature: float = 0.0
     ollama_seed: int = 42
     ollama_think: bool = False
+    # Model for canonical names and the process hierarchy at export: "claude", "ollama" or
+    # "none" (only the stored mappings). Gemma gets smaller batches than Claude.
+    vocabulary_model: str = "claude"
+    ollama_vocabulary_batch: int = 40
+    # `extract run` maps new biomarker names with vocabulary_model after this many extracted
+    # papers (and at the end of the run); 0 = only at export.
+    vocabulary_every: int = 100
     # Jev triage: papers with p(relevant) >= threshold are extracted.
     triage_threshold: float = 0.5
     triage_chunk_size: int = 10

@@ -34,7 +34,7 @@ from arxiv_walker.extract.jobs import (
     usage_summary,
 )
 from arxiv_walker.extract.ollama_backend import ContextTooSmallError, OllamaBackend
-from arxiv_walker.extract.pipeline import ExtractionPipeline, run_pipeline
+from arxiv_walker.extract.pipeline import NO_FULLTEXT, ExtractionPipeline, run_pipeline
 from arxiv_walker.extract.schema import PaperExtraction, json_schema
 from arxiv_walker.extract.vocabulary import (
     HierarchyResult,
@@ -42,6 +42,13 @@ from arxiv_walker.extract.vocabulary import (
     ProcessMapping,
     VocabularyResult,
     build_all,
+    build_vocabulary,
+    canonical_variants,
+    check_vocabulary,
+    misassigned,
+    names_text,
+    similar_canonical,
+    similar_examples,
 )
 from arxiv_walker.store.schema import connect, create_schema
 
@@ -135,6 +142,10 @@ def _no_network() -> AccessChecker:
                          _sleep=lambda s: None)
 
 
+# The real text lookup, before the `env` fixture replaces it.
+TEXT_FOR = ExtractionPipeline._text_for
+
+
 PAPERS = [
     # paper_id, doi, title
     ("pmid:1", "10.1000/AAA", "Frontal EEG asymmetry in major depression"),
@@ -146,7 +157,10 @@ PAPERS = [
 
 
 @pytest.fixture
-def env(tmp_path: Path) -> dict[str, Any]:
+def env(tmp_path: Path, monkeypatch) -> dict[str, Any]:
+    # Without a full text a paper is not analyzed; the test papers get one.
+    monkeypatch.setattr(ExtractionPipeline, "_text_for", lambda self, paper, row: (
+        f"# {paper['title']}\n\n# Full text\nAn article.", "fulltext (PMC XML)"))
     db = str(tmp_path / "walker.duckdb")
     con = connect(db)
     create_schema(con)
@@ -222,7 +236,8 @@ def test_run_extracts_relevant_papers_once(env: dict[str, Any]) -> None:
         "SELECT covariates, paradigm, analysis_basis, verified, fulltext_access "
         "FROM extract_papers WHERE paper_id = 'pmid:1'"
     ).fetchone()
-    assert paper == ("age; sex; medication", "resting eyes closed", "abstract", "no", "unknown")
+    assert paper == ("age; sex; medication", "resting eyes closed", "fulltext (PMC XML)", "no",
+                     "unknown")
 
     # A second run has nothing left to do.
     run_pipeline(env["pipeline"](), limit=10, seed=1)
@@ -366,6 +381,147 @@ def test_export_contains_vocabulary_and_hierarchy(env: dict[str, Any]) -> None:
     assert claude.calls == calls
 
 
+def test_similar_examples_take_the_closest_names_in_turn() -> None:
+    known = {"frontal alpha asymmetry index": "frontal alpha asymmetry",
+             "FAA score": "frontal alpha asymmetry",
+             "relative alpha power": "relative alpha power",
+             "theta/beta ratio": "theta/beta ratio",
+             "P300 latency": "P300 latency"}
+    ex = similar_examples(["alpha asymmetry", "theta beta ratio (TBR)"], known, limit=3)
+    # Each name's closest first, then the next closest; unrelated names never.
+    assert ex == [("frontal alpha asymmetry index", "frontal alpha asymmetry"),
+                  ("theta/beta ratio", "theta/beta ratio"),
+                  ("relative alpha power", "relative alpha power")]
+    # A name of the batch is never its own example.
+    assert ("P300 latency", "P300 latency") not in similar_examples(["P300 latency"], known)
+
+
+def test_only_similar_canonical_names_are_sent(env: dict[str, Any]) -> None:
+    con = env["con"]
+    create_extract_schema(con)
+    for name, canon in (("FAA index", "frontal alpha asymmetry"),
+                        ("TBR", "theta/beta ratio"),
+                        ("P3b latency", "P300 latency")):
+        con.execute("INSERT INTO extract_alias_map VALUES (?, ?)", [name, canon])
+        con.execute("INSERT INTO extract_vocabulary (canonical_name) VALUES (?) "
+                    "ON CONFLICT DO NOTHING", [canon])
+    variants = canonical_variants(con)
+    # A name and its alias both count, as do the names already mapped to a canonical name.
+    assert similar_canonical(variants, {"alpha asymmetry": [], "theta beta": ["TBR"]},
+                             k=1) == ["frontal alpha asymmetry", "theta/beta ratio"]
+    assert similar_canonical(variants, {"P3b peak latency": []}, k=1) == ["P300 latency"]
+    # Candidates are shown with the names mapped to them, to tell abbreviations apart.
+    assert "P300 latency (also: P3b latency)" in names_text({"P3 latency": []}, variants, {})
+
+
+def test_answer_written_next_to_another_name_is_not_mapped() -> None:
+    variants = {"NT amplitude": {"NT amplitude"},
+                "total number of state transitions": {"total number of state transitions"},
+                "ERD": {"ERD"}, "alpha power": {"alpha power"},
+                "parietal alpha-band power": {"parietal alpha-band power"}}
+    assert misassigned("total number of state transitions", "NT amplitude", variants)
+    assert not misassigned("NT amplitude", "NT amplitude", variants)
+    # Merging into a name of the same batch is what the rule asks for.
+    assert not misassigned("parietal alpha-band power", "alpha power", variants)
+    # An expanded abbreviation shares nothing with the name but fits no other name either.
+    assert not misassigned("ERD", "event-related desynchronization", variants)
+
+
+class RecordingVocabularyModel(StubVocabularyClaude):
+    def __init__(self, fail: bool = False) -> None:
+        super().__init__()
+        self.texts: list[str] = []
+        self.fail = fail
+
+    def ask(self, system_prompt: str, user_text: str, model_cls: Any, schema: Any) -> Any:
+        self.texts.append(user_text)
+        if self.fail:
+            raise ClaudeOutputError("invalid output", "{")
+        return super().ask(system_prompt, user_text, model_cls, schema)
+
+
+def test_answer_with_a_copied_suggestion_is_still_matched(env: dict[str, Any]) -> None:
+    run_pipeline(env["pipeline"](), limit=10, seed=1)
+    con = env["con"]
+
+    class CopiesSuggestion(StubVocabularyClaude):
+        def ask(self, system_prompt: str, user_text: str, model_cls: Any, schema: Any) -> Any:
+            lines = [line[2:] for line in user_text.splitlines() if line.startswith("- ")]
+            if model_cls is VocabularyResult:
+                return VocabularyResult(mappings=[
+                    NameMapping(name=n.upper(), canonical_name="FAA") for n in lines])
+            return HierarchyResult(mappings=[
+                ProcessMapping(process=n, higher_order_process="agreed") for n in lines])
+
+    build_all(con, CopiesSuggestion())
+    assert con.execute("SELECT COUNT(*) FROM extract_alias_map").fetchone()[0] == 1
+    assert con.execute("SELECT COUNT(*) FROM extract_process_hierarchy").fetchone()[0] == 2
+
+
+def test_new_names_get_stored_mappings_as_examples(env: dict[str, Any]) -> None:
+    run_pipeline(env["pipeline"](), limit=10, seed=1)
+    con = env["con"]
+    con.execute("INSERT INTO extract_alias_map VALUES ('frontal alpha asymmetry index', 'FAA')")
+    model = RecordingVocabularyModel()
+    assert build_vocabulary(con, model, batch_size=40) == 1
+    assert "Earlier mappings:\nfrontal alpha asymmetry index -> FAA" in model.texts[0]
+
+
+def test_failed_batch_is_skipped_and_sent_again(env: dict[str, Any]) -> None:
+    run_pipeline(env["pipeline"](), limit=10, seed=1)
+    con = env["con"]
+    warnings: list[str] = []
+    assert build_all(con, RecordingVocabularyModel(fail=True), warn=warnings.append) == (1, 2)
+    assert len(warnings) == 3
+    assert con.execute("SELECT COUNT(*) FROM extract_alias_map").fetchone()[0] == 0
+    # The next run sends the same names again.
+    assert build_all(con, StubVocabularyClaude()) == (1, 2)
+
+
+def test_check_vocabulary_compares_without_writing(env: dict[str, Any]) -> None:
+    run_pipeline(env["pipeline"](), limit=10, seed=1)
+    con = env["con"]
+    build_all(con, StubVocabularyClaude())
+    con.execute("UPDATE extract_alias_map SET canonical_name = 'FAA'")
+    rows = check_vocabulary(con, StubVocabularyClaude())
+    assert [(r["type"], r["stored"], r["same"]) for r in rows] == [
+        ("biomarker", "FAA", "no"), ("cognitive", "agreed process", "yes"),
+        ("physiological", "agreed process", "yes")]
+    assert con.execute("SELECT DISTINCT canonical_name FROM extract_alias_map").fetchall() == [
+        ("FAA",)]
+
+
+class RunVocabularyModel(RecordingVocabularyModel):
+    version_tag = "stub"
+
+    def pop_calls(self) -> list[dict[str, Any]]:
+        return []
+
+
+def test_run_maps_new_names_every_n_papers(env: dict[str, Any]) -> None:
+    model = RunVocabularyModel()
+    pipeline = ExtractionPipeline(env["con"], Settings(), env["engine"],
+                                  env["pipeline"]().claude, _no_network(), env["control"],
+                                  env["tmp"], echo=lambda s: None, vocabulary=(model, 40))
+    pipeline.cfg.vocabulary_every = 2
+    result = run_pipeline(pipeline, limit=10, seed=1)
+    assert result.completed == 3
+    # After the second paper; at the end the third paper brought no new name to ask about.
+    assert len(model.texts) == 1
+    assert "(aliases: FAA)" in model.texts[0]
+    assert env["con"].execute("SELECT COUNT(*) FROM extract_alias_map").fetchone()[0] == 1
+
+
+def test_failed_name_mapping_does_not_stop_the_run(env: dict[str, Any]) -> None:
+    pipeline = ExtractionPipeline(env["con"], Settings(), env["engine"],
+                                  env["pipeline"]().claude, _no_network(), env["control"],
+                                  env["tmp"], echo=lambda s: None,
+                                  vocabulary=(RunVocabularyModel(fail=True), 40))
+    pipeline.cfg.vocabulary_every = 1
+    result = run_pipeline(pipeline, limit=10, seed=1)
+    assert result.completed == 3 and not result.errors and not result.paused
+
+
 def test_usage_is_measured_and_extrapolated(env: dict[str, Any]) -> None:
     run_pipeline(env["pipeline"](), limit=10, seed=1)
     con = env["con"]
@@ -387,7 +543,9 @@ def test_usage_is_measured_and_extrapolated(env: dict[str, Any]) -> None:
     assert u["papers_per_hour_with_limits"] == pytest.approx(200 / 168)
 
 
-def test_missing_fulltext_is_retried_instead_of_using_the_abstract(env: dict[str, Any]) -> None:
+def test_missing_fulltext_is_retried_instead_of_using_the_abstract(
+        env: dict[str, Any], monkeypatch) -> None:
+    monkeypatch.setattr(ExtractionPipeline, "_text_for", TEXT_FOR)
     con = env["con"]
     create_extract_schema(con)
     for pid in ("pmid:1", "pmid:2", "pmid:5"):
@@ -400,6 +558,32 @@ def test_missing_fulltext_is_retried_instead_of_using_the_abstract(env: dict[str
     assert con.execute(
         "SELECT COUNT(*) FROM extract_jobs WHERE step = 'claude' AND status = 'error' "
         "AND message LIKE 'full text (pmc_xml)%'").fetchone()[0] == 3
+
+
+def test_paper_without_full_text_is_marked_not_analyzed(env: dict[str, Any], monkeypatch,
+                                                         tmp_path: Path) -> None:
+    from arxiv_walker.extract.export import export_xlsx
+
+    monkeypatch.setattr(ExtractionPipeline, "_text_for", TEXT_FOR)
+    result = run_pipeline(env["pipeline"](), limit=10, seed=1)
+    # No access route at all: the abstract is never sent to Claude.
+    assert result.completed == 0 and len(result.errors) == 3
+    assert _calls(env["fake"]) == 0
+    con = env["con"]
+    assert con.execute(
+        "SELECT DISTINCT analysis_basis FROM extract_papers WHERE selected").fetchall() == [
+        (NO_FULLTEXT,)]
+    assert con.execute(
+        "SELECT COUNT(*) FROM extract_jobs WHERE step = 'claude' AND status = 'error' "
+        "AND message = 'no full text'").fetchone()[0] == 3
+    # The papers are listed in the Excel file, without biomarkers.
+    xlsx = tmp_path / "out.xlsx"
+    export_xlsx(con, xlsx)
+    ws = load_workbook(xlsx)["Papers"]
+    header = [c.value for c in ws[1]]
+    rows = [dict(zip(header, (c.value for c in r))) for r in ws.iter_rows(min_row=2)]
+    assert len(rows) == 3
+    assert {(r["analysis_basis"], r["n_biomarkers"]) for r in rows} == {(NO_FULLTEXT, 0)}
 
 
 def test_pdf_folder_matches_by_doi(tmp_path: Path, env: dict[str, Any]) -> None:
