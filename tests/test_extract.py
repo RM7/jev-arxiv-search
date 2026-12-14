@@ -573,9 +573,20 @@ def test_upload_puts_the_file_into_the_file_drop(tmp_path: Path) -> None:
     upload(f, "https://bwsyncandshare.kit.edu/s/AbC123", _transport=httpx.MockTransport(handler))
     req = seen[0]
     assert req.method == "PUT" and str(req.url) == (
-        "https://bwsyncandshare.kit.edu/public.php/webdav/extract_backup_2026-12-14_10-00-00.zip")
-    assert req.headers["authorization"] == "Basic " + base64.b64encode(b"AbC123:").decode()
+        "https://bwsyncandshare.kit.edu/public.php/dav/files/AbC123/"
+        "extract_backup_2026-12-14_10-00-00.zip")
+    assert req.headers["authorization"] == "Basic " + base64.b64encode(b"anonymous:").decode()
     assert req.content == b"zip"
+
+    # An older Nextcloud without that endpoint gets the legacy WebDAV form.
+    seen.clear()
+    def old_server(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(404 if "/dav/files/" in str(request.url) else 201)
+
+    upload(f, "https://h/s/AbC123", password="pw", _transport=httpx.MockTransport(old_server))
+    assert str(seen[1].url) == "https://h/public.php/webdav/extract_backup_2026-12-14_10-00-00.zip"
+    assert seen[1].headers["authorization"] == "Basic " + base64.b64encode(b"AbC123:pw").decode()
     with pytest.raises(BackupError, match="HTTP 403"):
         upload(f, "https://h/s/x", _transport=httpx.MockTransport(lambda r: httpx.Response(403)))
     with pytest.raises(BackupError, match="must look like"):

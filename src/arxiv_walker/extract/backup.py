@@ -117,16 +117,26 @@ def upload(path: Path, share_url: str, password: str = "",
     token = parts.path.rstrip("/").rsplit("/", 1)[-1]
     if parts.scheme != "https" or "/s/" not in parts.path or not token:
         raise BackupError("the upload link must look like https://<host>/s/<token>")
-    url = f"https://{parts.netloc}/public.php/webdav/{quote(path.name)}"
+    name = quote(path.name)
+    # Current Nextcloud (e.g. bwSync&Share); older versions only know the second form.
+    targets = [(f"https://{parts.netloc}/public.php/dav/files/{token}/{name}",
+                ("anonymous", password)),
+               (f"https://{parts.netloc}/public.php/webdav/{name}", (token, password))]
+    status = 0
     try:
-        with httpx.Client(transport=_transport, timeout=httpx.Timeout(600.0)) as client, \
-                path.open("rb") as f:
-            response = client.put(url, content=f, auth=(token, password),
-                                  headers={"X-Requested-With": "XMLHttpRequest"})
+        with httpx.Client(transport=_transport, timeout=httpx.Timeout(600.0)) as client:
+            for url, auth in targets:
+                with path.open("rb") as f:
+                    response = client.put(url, content=f, auth=auth,
+                                          headers={"X-Requested-With": "XMLHttpRequest"})
+                status = response.status_code
+                if status in (200, 201, 204):
+                    return
+                if status not in (404, 405, 409):
+                    break
     except httpx.HTTPError as e:
         raise BackupError(f"upload of {path.name} failed: {e}") from e
-    if response.status_code not in (200, 201, 204):
-        raise BackupError(f"upload of {path.name} failed: HTTP {response.status_code}")
+    raise BackupError(f"upload of {path.name} failed: HTTP {status}")
 
 
 def restore(zips: list[Path], db_path: Path) -> dict[str, int]:
