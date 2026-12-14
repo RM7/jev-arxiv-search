@@ -1,7 +1,8 @@
 """Backups of the extraction, small enough to keep many, and the restore from them.
 
 A snapshot holds everything needed to continue the extraction in a new database:
-the extract_* tables, the access check, the Jev screening and the members of the
+the extract_* tables, the access check, the fetch status of the full texts, the Jev
+screening and the members of the
 extracted collections, as zstd Parquet in one zip. The paper metadata (titles,
 abstracts, ids) of these collections changes rarely and goes into a separate zip.
 The arXiv snapshot, the other collections and the search index are left out; they
@@ -30,7 +31,7 @@ from arxiv_walker.extract.jobs import create_extract_schema
 from arxiv_walker.screen import create_screen_schema
 from arxiv_walker.store.schema import connect, create_schema
 
-FIXED_TABLES = ("paper_access", "screen_results", "collections", "fetch_log")
+FIXED_TABLES = ("paper_access", "paper_fulltext", "screen_results", "collections", "fetch_log")
 SNAPSHOT_PREFIX = "extract_backup_"
 PAPERS_PREFIX = "papers_metadata_"
 EXPORT_PREFIX = "extract_export_"
