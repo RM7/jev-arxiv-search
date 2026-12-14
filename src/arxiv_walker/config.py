@@ -64,8 +64,9 @@ class ExtractConfig(BaseModel):
     # "none" (only the stored mappings). Gemma gets smaller batches than Claude.
     vocabulary_model: str = "claude"
     ollama_vocabulary_batch: int = 40
-    # `extract run` maps new biomarker names with vocabulary_model after this many extracted
-    # papers (and at the end of the run); 0 = only at export.
+    # `extract run` maps new biomarker names and processes (cognitive and physiological
+    # hierarchy) with vocabulary_model after this many extracted papers and at the end of
+    # the run; 0 = only at export.
     vocabulary_every: int = 100
     # Jev triage: papers with p(relevant) >= threshold are extracted.
     triage_threshold: float = 0.5

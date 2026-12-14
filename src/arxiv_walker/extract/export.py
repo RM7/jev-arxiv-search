@@ -34,8 +34,10 @@ BIOMARKER_COLUMNS = [
     "signal_domain", "signal_domain_conf", "use_case", "condition_category", "condition_conf",
     "biomarker_role", "effect_size_performance", "physiological_interpretation",
     "physiological_interpretation_provenance", "direction", "direction_conf",
-    "higher_order_physiological_process", "cognitive_process", "cognitive_process_provenance",
-    "higher_order_cognitive_process", "associated_symptoms", "associated_symptoms_provenance",
+    "higher_order_physiological_process", "higher_order_physiological_process_unified",
+    "cognitive_process", "cognitive_process_provenance",
+    "higher_order_cognitive_process", "higher_order_cognitive_process_unified",
+    "associated_symptoms", "associated_symptoms_provenance",
     "evidence_quote", "quote_in_text", "cites_other_work", "without_result",
     "claude_confidence", "paradigm", "covariates", "is_review",
     "analysis_basis", "extraction_version", "verified", "notes",
@@ -154,14 +156,11 @@ def collect(con: duckdb.DuckDBPyConnection) -> dict[str, list[dict[str, Any]]]:
         row.update({c: f.get(c) for c in BIOMARKER_COLUMNS if c in f})
         row["display_name"] = display_name(f)
         row["canonical_name"] = alias_map.get(f["biomarker"], "")
-        # The agreed hierarchy wins over Claude's own suggestion.
-        row["higher_order_cognitive_process"] = hierarchy.get(
-            ("cognitive", f["cognitive_process"]), f["higher_order_cognitive_process"]
-        )
-        row["higher_order_physiological_process"] = hierarchy.get(
-            ("physiological", f["physiological_interpretation"]),
-            f["higher_order_physiological_process"],
-        )
+        # Next to the extraction model's own suggestion, so both can be compared.
+        row["higher_order_cognitive_process_unified"] = hierarchy.get(
+            ("cognitive", f["cognitive_process"]), "")
+        row["higher_order_physiological_process_unified"] = hierarchy.get(
+            ("physiological", f["physiological_interpretation"]), "")
         for c in ("signal_domain_conf", "condition_conf", "direction_conf"):
             row[c] = _conf(f[c])
         row["verified"] = f["verified"] or "no"

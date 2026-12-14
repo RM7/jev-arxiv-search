@@ -51,7 +51,7 @@ from arxiv_walker.extract.schema import (
     json_schema,
     unique_findings,
 )
-from arxiv_walker.extract.vocabulary import build_vocabulary
+from arxiv_walker.extract.vocabulary import build_all
 
 logger = logging.getLogger(__name__)
 
@@ -483,14 +483,16 @@ class ExtractionPipeline:
                   jev=self.engine.since(mark))
 
     def _step_vocabulary(self) -> None:
-        """Map the biomarker names not mapped yet; a failure never stops the extraction."""
+        """Map new biomarker names and processes (cognitive and physiological hierarchy);
+        a failure never stops the extraction."""
         model, batch = self.vocabulary
-        self.echo(f"Mapping new biomarker names with {model.version_tag} ...")
+        self.echo(f"Mapping new biomarker names and processes with {model.version_tag} ...")
         start = time.monotonic()
         try:
-            n = build_vocabulary(self.con, model, batch,
-                                 warn=lambda s: self.echo(f"  Warning: {s}; sent again next time."))
-            self.echo(f"  {n} new biomarker names mapped.")
+            names, processes = build_all(
+                self.con, model, batch,
+                warn=lambda s: self.echo(f"  Warning: {s}; sent again next time."))
+            self.echo(f"  {names} new biomarker names and {processes} new processes sent.")
         except ClaudeError as e:
             self.echo(f"  Names not mapped now ({e}); the next time maps them.")
         finally:

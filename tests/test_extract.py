@@ -368,8 +368,12 @@ def test_export_contains_vocabulary_and_hierarchy(env: dict[str, Any]) -> None:
     header = [c.value for c in ws[1]]
     row = [c.value for c in ws[2]]
     assert row[header.index("canonical_name")] == "frontal alpha asymmetry (FAA)"
-    assert row[header.index("higher_order_cognitive_process")] == "agreed process"
-    assert row[header.index("higher_order_physiological_process")] == "agreed process"
+    # The extraction's own suggestion stays; the unified one is next to it.
+    assert row[header.index("higher_order_cognitive_process")] == "positive valence processing"
+    assert row[header.index("higher_order_cognitive_process_unified")] == "agreed process"
+    assert row[header.index("higher_order_physiological_process")] == \
+        "cortical arousal regulation"
+    assert row[header.index("higher_order_physiological_process_unified")] == "agreed process"
     vocab = wb["Vocabulary"]
     vh = [c.value for c in vocab[1]]
     assert vocab.cell(row=2, column=vh.index("n_papers") + 1).value == 3
@@ -506,10 +510,13 @@ def test_run_maps_new_names_every_n_papers(env: dict[str, Any]) -> None:
     pipeline.cfg.vocabulary_every = 2
     result = run_pipeline(pipeline, limit=10, seed=1)
     assert result.completed == 3
-    # After the second paper; at the end the third paper brought no new name to ask about.
-    assert len(model.texts) == 1
+    # After the second paper: the name and both processes; at the end the third paper
+    # brought nothing new to ask about.
+    assert len(model.texts) == 3
     assert "(aliases: FAA)" in model.texts[0]
-    assert env["con"].execute("SELECT COUNT(*) FROM extract_alias_map").fetchone()[0] == 1
+    con = env["con"]
+    assert con.execute("SELECT COUNT(*) FROM extract_alias_map").fetchone()[0] == 1
+    assert con.execute("SELECT COUNT(*) FROM extract_process_hierarchy").fetchone()[0] == 2
 
 
 def test_failed_name_mapping_does_not_stop_the_run(env: dict[str, Any]) -> None:
