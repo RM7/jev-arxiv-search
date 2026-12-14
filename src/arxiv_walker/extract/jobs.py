@@ -17,6 +17,9 @@ from arxiv_walker.ingest.normalize import normalize_doi, title_key
 
 STEPS = ("triage", "access", "claude", "jev_fields")
 
+# analysis_basis of a paper without full text; the abstract alone is never analyzed.
+NO_FULLTEXT = "no full text (not analyzed)"
+
 EXTRACT_DDL = [
     """
     CREATE TABLE IF NOT EXISTS extract_jobs (

@@ -13,7 +13,7 @@ from openpyxl.styles import Font
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
-from arxiv_walker.extract.pipeline import NO_FULLTEXT
+from arxiv_walker.extract.jobs import NO_FULLTEXT
 from arxiv_walker.extract.schema import display_name
 
 YES_NO = '"no,yes"'

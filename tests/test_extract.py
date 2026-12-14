@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import stat
 import sys
@@ -14,6 +15,7 @@ from openpyxl import load_workbook
 from arxiv_walker.config import Settings
 from arxiv_walker.extract import fulltext
 from arxiv_walker.extract.access import AccessChecker, parse_jop_states
+from arxiv_walker.extract.backup import BackupError, BackupTarget
 from arxiv_walker.extract.claude_cli import (
     ClaudeCLI,
     ClaudeOutputError,
@@ -507,7 +509,7 @@ def test_run_maps_new_names_every_n_papers(env: dict[str, Any]) -> None:
     pipeline = ExtractionPipeline(env["con"], Settings(), env["engine"],
                                   env["pipeline"]().claude, _no_network(), env["control"],
                                   env["tmp"], echo=lambda s: None, vocabulary=(model, 40))
-    pipeline.cfg.vocabulary_every = 2
+    pipeline.cfg.checkpoint_every = 2
     result = run_pipeline(pipeline, limit=10, seed=1)
     assert result.completed == 3
     # After the second paper: the name and both processes; at the end the third paper
@@ -524,9 +526,92 @@ def test_failed_name_mapping_does_not_stop_the_run(env: dict[str, Any]) -> None:
                                   env["pipeline"]().claude, _no_network(), env["control"],
                                   env["tmp"], echo=lambda s: None,
                                   vocabulary=(RunVocabularyModel(fail=True), 40))
-    pipeline.cfg.vocabulary_every = 1
+    pipeline.cfg.checkpoint_every = 1
     result = run_pipeline(pipeline, limit=10, seed=1)
     assert result.completed == 3 and not result.errors and not result.paused
+
+
+def test_backup_restores_into_a_new_database_that_continues(env: dict[str, Any],
+                                                            tmp_path: Path) -> None:
+    from arxiv_walker.extract.backup import restore, write_papers, write_snapshot
+
+    run_pipeline(env["pipeline"](), limit=2, seed=1)
+    con = env["con"]
+    calls = _calls(env["fake"])
+    collections = Settings().extract.collections
+    snap = write_snapshot(con, tmp_path / "bak", collections)
+    papers = write_papers(con, tmp_path / "bak", collections)
+    db = tmp_path / "restored" / "walker.duckdb"
+    db.parent.mkdir()
+    counts = restore([snap, papers], db)
+    for table in ("extract_findings", "extract_jobs", "extract_papers", "papers"):
+        assert counts[table] == con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+    with pytest.raises(BackupError):
+        restore([snap, papers], db)  # never into an existing file
+
+    # The restored database continues where the run stopped: only the third paper is new.
+    con2 = connect(str(db))
+    claude = env["pipeline"]().claude
+    pipeline = ExtractionPipeline(con2, Settings(), env["engine"], claude, _no_network(),
+                                  env["control"], tmp_path, echo=lambda s: None)
+    result = run_pipeline(pipeline, limit=10, seed=1)
+    con2.close()
+    assert result.completed == 1 and _calls(env["fake"]) == calls + 1
+
+
+def test_upload_puts_the_file_into_the_file_drop(tmp_path: Path) -> None:
+    from arxiv_walker.extract.backup import upload
+
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(201)
+
+    f = tmp_path / "extract_backup_2026-12-14_10-00-00.zip"
+    f.write_bytes(b"zip")
+    upload(f, "https://bwsyncandshare.kit.edu/s/AbC123", _transport=httpx.MockTransport(handler))
+    req = seen[0]
+    assert req.method == "PUT" and str(req.url) == (
+        "https://bwsyncandshare.kit.edu/public.php/webdav/extract_backup_2026-12-14_10-00-00.zip")
+    assert req.headers["authorization"] == "Basic " + base64.b64encode(b"AbC123:").decode()
+    assert req.content == b"zip"
+    with pytest.raises(BackupError, match="HTTP 403"):
+        upload(f, "https://h/s/x", _transport=httpx.MockTransport(lambda r: httpx.Response(403)))
+    with pytest.raises(BackupError, match="must look like"):
+        upload(f, "https://h/index.php/apps/files")
+
+
+def test_checkpoint_backs_up_and_resends_failed_paper_metadata(env: dict[str, Any],
+                                                               tmp_path: Path,
+                                                               monkeypatch) -> None:
+    from arxiv_walker.extract import backup
+
+    sent: list[str] = []
+    fail = {"papers": True}
+
+    def fake_upload(path: Path, url: str, password: str = "") -> None:
+        if fail["papers"] and path.name.startswith(backup.PAPERS_PREFIX):
+            raise BackupError("upload failed: HTTP 500")
+        sent.append(path.name.split("_2")[0])
+
+    monkeypatch.setattr(backup, "upload", fake_upload)
+    target = BackupTarget(tmp_path / "bak", Settings().extract.collections,
+                          share_url="https://h/s/t", keep=1)
+    pipeline = ExtractionPipeline(env["con"], Settings(), env["engine"],
+                                  env["pipeline"]().claude, _no_network(), env["control"],
+                                  env["tmp"], echo=lambda s: None, backup=target)
+    pipeline.cfg.checkpoint_every = 2
+    run_pipeline(pipeline, limit=10, seed=1)
+    # Two checkpoints (after paper 2 and at the end); the metadata upload failed both times.
+    assert sent == ["extract_backup", "extract_export"] * 2
+    fail["papers"] = False
+    backup.run_backup(env["con"], target, echo=lambda s: None)
+    assert sent[-3:] == ["extract_backup", "extract_export", "papers_metadata"]
+    backup.run_backup(env["con"], target, echo=lambda s: None)
+    assert sent[-2:] == ["extract_backup", "extract_export"]  # metadata unchanged: not again
+    # Only the newest local file of each kind is kept.
+    assert len(list((tmp_path / "bak").glob("extract_backup_*"))) == 1
 
 
 def test_usage_is_measured_and_extrapolated(env: dict[str, Any]) -> None:

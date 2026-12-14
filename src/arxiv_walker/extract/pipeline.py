@@ -26,6 +26,7 @@ from arxiv_walker.extract.access import (
     AccessChecker,
 )
 from arxiv_walker.extract.access_run import store_access
+from arxiv_walker.extract.backup import BackupError, BackupTarget, run_backup
 from arxiv_walker.extract.claude_cli import (
     ClaudeCLI,
     ClaudeError,
@@ -35,6 +36,7 @@ from arxiv_walker.extract.claude_cli import (
 )
 from arxiv_walker.extract.jev_fields import finding_fields, paper_fields, triage
 from arxiv_walker.extract.jobs import (
+    NO_FULLTEXT,
     RunControl,
     candidate_papers,
     create_extract_schema,
@@ -84,10 +86,6 @@ class CountingEngine:
 
     def since(self, mark: tuple[int, int]) -> tuple[int, int]:
         return self.calls - mark[0], self.questions - mark[1]
-
-
-# analysis_basis of a paper without full text; the abstract alone is never analyzed.
-NO_FULLTEXT = "no full text (not analyzed)"
 
 
 class FulltextMissingError(Exception):
@@ -140,9 +138,11 @@ class ExtractionPipeline:
         data_dir: Path,
         echo: Callable[[str], None] = print,
         vocabulary: tuple[Any, int] | None = None,
+        backup: BackupTarget | None = None,
     ) -> None:
-        """`vocabulary`: model and batch size that map new biomarker names every
-        `extract.vocabulary_every` papers; None leaves that to the export."""
+        """At every checkpoint (`extract.checkpoint_every` papers and the end of the run):
+        `vocabulary`, model and batch size that map new names and processes, and `backup`;
+        None leaves either out."""
         self.con = con
         self.settings = settings
         self.cfg = settings.extract
@@ -155,6 +155,7 @@ class ExtractionPipeline:
             self.access.xml_dir = data_dir / "fulltext_xml"
         self.echo = echo
         self.vocabulary = vocabulary
+        self.backup = backup
         self.system_prompt = extraction_prompt(claude.list_first)
         self.schema = json_schema(claude.list_first)
         create_extract_schema(con)
@@ -498,6 +499,18 @@ class ExtractionPipeline:
         finally:
             log_usage(self.con, None, "vocabulary", time.monotonic() - start, model.pop_calls())
 
+    def _checkpoint(self) -> None:
+        if self.vocabulary:
+            self._step_vocabulary()
+        if self.backup:
+            self.echo("Backing up ...")
+            start = time.monotonic()
+            try:
+                run_backup(self.con, self.backup, self.echo)
+            except (OSError, duckdb.Error, BackupError) as e:
+                self.echo(f"  Warning: backup failed ({e}); the next checkpoint tries again.")
+            log_usage(self.con, None, "backup", time.monotonic() - start)
+
     async def _process(self, paper: dict[str, Any]) -> bool:
         """Run the missing steps of one paper; False if Claude failed for it."""
         done = done_steps(self.con, paper["paper_id"])
@@ -562,9 +575,9 @@ class ExtractionPipeline:
                 self.echo(f"[{i}/{len(todo)}] {paper['paper_id']}  {paper['title'][:80]}")
                 if await self._process(paper):
                     result.completed += 1
-                    every = self.cfg.vocabulary_every
-                    if self.vocabulary and every and result.completed % every == 0:
-                        self._step_vocabulary()
+                    every = self.cfg.checkpoint_every
+                    if every and result.completed % every == 0:
+                        self._checkpoint()
                 else:
                     result.errors.append(paper["paper_id"])
                 self._progress(stage="extract", current=paper["paper_id"],
@@ -572,9 +585,9 @@ class ExtractionPipeline:
         except PipelinePausedError as e:
             result.paused, result.reset = e.reason, e.reset
         finally:
-            every = self.cfg.vocabulary_every
-            if self.vocabulary and every and result.completed % every:
-                self._step_vocabulary()
+            every = self.cfg.checkpoint_every
+            if every and result.completed % every:
+                self._checkpoint()
             self.control.write_progress(
                 running=False, paused=result.paused, reset=result.reset,
                 selected=self._selected_count(), completed_this_run=result.completed,

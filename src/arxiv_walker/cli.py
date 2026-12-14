@@ -19,6 +19,7 @@ from arxiv_walker.decision.base import DecisionEngine, DecisionError
 from arxiv_walker.decision.factory import make_decision_engine
 from arxiv_walker.extract.access import AccessChecker
 from arxiv_walker.extract.access_run import access_summary, run_access_check
+from arxiv_walker.extract.backup import BackupError, BackupTarget, restore, run_backup
 from arxiv_walker.extract.claude_cli import ClaudeCLI, ClaudeUnavailableError
 from arxiv_walker.extract.compare import export_compare, run_compare
 from arxiv_walker.extract.export import export_xlsx, import_xlsx
@@ -863,6 +864,17 @@ def _make_extractor(settings: Settings, control: RunControl, extractor: str | No
                      claude_bin=cfg.claude_bin, timeout_sec=cfg.claude_timeout_sec)
 
 
+def _backup_target(settings: Settings, data: Path) -> BackupTarget:
+    cfg = settings.extract
+    return BackupTarget(
+        out_dir=Path(cfg.backup_dir) if cfg.backup_dir else data / "backups",
+        collections=cfg.collections,
+        share_url=os.environ.get("BACKUP_UPLOAD_URL") or "",
+        password=os.environ.get("BACKUP_UPLOAD_PASSWORD") or "",
+        keep=cfg.backup_keep,
+    )
+
+
 def _extract_context(settings: Settings, data_dir: str | None) -> tuple[str, Path, RunControl]:
     db_path = _db_path(settings, data_dir)
     _require_db(db_path)
@@ -923,16 +935,21 @@ def extract_run(
     signal.signal(signal.SIGINT, on_sigint)
     control.clear_stop()
 
-    vocabulary = None
-    if cfg.vocabulary_every and cfg.vocabulary_model != "none":
-        vocabulary = _vocabulary_model(settings, control, cfg.vocabulary_model, None, None)
+    vocabulary = backup = None
+    if cfg.checkpoint_every:
+        if cfg.vocabulary_model != "none":
+            vocabulary = _vocabulary_model(settings, control, cfg.vocabulary_model, None, None)
+        backup = _backup_target(settings, data)
+        if not backup.share_url:
+            typer.echo(f"Note: BACKUP_UPLOAD_URL is not set; backups stay in {backup.out_dir}.",
+                       err=True)
 
     while True:
         con = _connect_or_explain(db_path, control)
         try:
             pipeline = ExtractionPipeline(
                 con, settings, engine, claude, access, control, data, echo=typer.echo,
-                vocabulary=vocabulary,
+                vocabulary=vocabulary, backup=backup,
             )
             result = run_pipeline(pipeline, limit, seed, retry_errors)
         finally:
@@ -1291,6 +1308,44 @@ def extract_vocabulary(
             typer.echo(f"{t}: {same}/{len(part)} as stored ({same / len(part):.0%}), "
                        f"{missing} without answer")
     typer.echo(f"Written {check}")
+
+
+@extract_app.command("backup")
+def extract_backup(
+    data_dir: str | None = typer.Option(None, "--data-dir", help="Data directory"),
+) -> None:
+    """Back up now, as `extract run` does every checkpoint: snapshot, Excel file and paper
+    metadata, uploaded to BACKUP_UPLOAD_URL if set. Not while `extract run` runs."""
+    settings = load_settings()
+    db_path, data, control = _extract_context(settings, data_dir)
+    target = _backup_target(settings, data)
+    con = _connect_or_explain(db_path, control, read_only=True)
+    try:
+        files = run_backup(con, target, typer.echo)
+    except BackupError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(1) from e
+    finally:
+        con.close()
+    typer.echo(f"Written to {target.out_dir}: " + ", ".join(f.name for f in files))
+
+
+@extract_app.command("restore")
+def extract_restore(
+    snapshot: str = typer.Argument(..., help="extract_backup_*.zip"),
+    papers: str = typer.Argument(..., help="papers_metadata_*.zip"),
+    db: str = typer.Option(..., "--db", help="New database file to create"),
+) -> None:
+    """Build a new database from a backup, to continue the extraction with
+    `extract run --data-dir <folder of the new database>`."""
+    try:
+        counts = restore([Path(snapshot), Path(papers)], Path(db))
+    except BackupError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(1) from e
+    typer.echo(f"Restored {db}: " + ", ".join(f"{t} {n}" for t, n in sorted(counts.items())))
+    typer.echo("The search index and other collections are not part of a backup; "
+               "`extract run` does not need them.")
 
 
 if __name__ == "__main__":
