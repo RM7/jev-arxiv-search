@@ -56,6 +56,9 @@ class ExtractConfig(BaseModel):
     # an error ("needs num_ctx ..."), to be run again with a larger --num-ctx.
     ollama_num_ctx: int = 49152
     ollama_num_predict: int = 8192
+    # Model layers on the GPU; 0 lets Ollama decide. A larger value (e.g. 99 = all) keeps
+    # Ollama from moving layers to the CPU, but fails to load if the GPU memory runs out.
+    ollama_num_gpu: int = 0
     # Temperature 0 and a fixed seed: the same text gives the same extraction.
     ollama_temperature: float = 0.0
     ollama_seed: int = 42

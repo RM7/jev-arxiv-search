@@ -46,6 +46,7 @@ class OllamaBackend:
         model: str = "gemma4:26b",
         num_ctx: int = 49152,
         num_predict: int = 8192,
+        num_gpu: int = 0,
         temperature: float = 0.0,
         seed: int = 42,
         think: bool = False,
@@ -56,6 +57,7 @@ class OllamaBackend:
         self.model = model
         self.num_ctx = num_ctx
         self.num_predict = num_predict
+        self.num_gpu = num_gpu
         self.temperature = temperature
         self.seed = seed
         self.think = think
@@ -75,6 +77,10 @@ class OllamaBackend:
         estimate = estimated_prompt_tokens(len(system), len(user_text))
         if estimate + self.num_predict > self.num_ctx:
             raise ContextTooSmallError(self._too_small(estimate))
+        options = {"num_ctx": self.num_ctx, "num_predict": self.num_predict,
+                   "temperature": self.temperature, "seed": self.seed}
+        if self.num_gpu:
+            options["num_gpu"] = self.num_gpu
         body = {
             "model": self.model,
             # The fixed system prompt comes first, so Ollama reuses it from its cache.
@@ -83,8 +89,7 @@ class OllamaBackend:
             "format": schema,
             "stream": False,
             "think": self.think,
-            "options": {"num_ctx": self.num_ctx, "num_predict": self.num_predict,
-                        "temperature": self.temperature, "seed": self.seed},
+            "options": options,
         }
         start = time.monotonic()
         try:
@@ -95,6 +100,12 @@ class OllamaBackend:
             message = response.text[:300]
             if response.status_code == 404 or "not found" in message:
                 raise ClaudeUnavailableError(f"Ollama model {self.model}: {message}")
+            # The model does not load (e.g. too many layers for the GPU): every paper would
+            # fail the same way, so the run pauses instead of marking them as errors.
+            if any(s in message.lower() for s in ("out of memory", "failed to load",
+                                                  "unable to load", "unable to allocate",
+                                                  "runner process has terminated")):
+                raise ClaudeUnavailableError(f"Ollama could not load {self.model}: {message}")
             raise ClaudeError(f"Ollama HTTP {response.status_code}: {message}")
         out = response.json()
         prompt_tokens = out.get("prompt_eval_count", 0)

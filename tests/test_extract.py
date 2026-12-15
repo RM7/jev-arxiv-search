@@ -650,6 +650,17 @@ def test_run_writes_progress_for_the_progress_command(env: dict[str, Any]) -> No
     assert data["selected"] == 3
 
 
+def test_triage_writes_its_own_progress(env: dict[str, Any]) -> None:
+    pipeline = env["pipeline"]()
+    writes: list[dict[str, Any]] = []
+    write = pipeline.control.write_progress
+    pipeline.control.write_progress = lambda **v: (writes.append(v), write(**v))
+    run_pipeline(pipeline, limit=10, seed=1)
+    triage = [w for w in writes if w.get("stage") == "triage"]
+    assert triage and triage[-1]["triaged"] == triage[-1]["candidates"]
+    assert triage[0]["triaged_at_start"] == 0 and triage[-1]["triage_started_at"]
+
+
 def test_usage_is_measured_and_extrapolated(env: dict[str, Any]) -> None:
     run_pipeline(env["pipeline"](), limit=10, seed=1)
     con = env["con"]
@@ -856,6 +867,22 @@ def test_ollama_backend_errors() -> None:
     offline = OllamaBackend(_transport=httpx.MockTransport(down))
     with pytest.raises(ClaudeUnavailableError):
         offline.ask("Extract.", COMPARE_TEXT, PaperExtraction, json_schema())
+
+    def no_memory(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"error": "llama runner: cudaMalloc failed: out of "
+                                                  "memory"})
+
+    full = OllamaBackend(_transport=httpx.MockTransport(no_memory))
+    with pytest.raises(ClaudeUnavailableError, match="could not load"):
+        full.ask("Extract.", COMPARE_TEXT, PaperExtraction, json_schema())
+
+
+def test_ollama_num_gpu_is_sent_only_when_set() -> None:
+    seen: list[dict] = []
+    backend = _ollama([_reply(EXTRACTION)], seen)
+    backend.num_gpu = 99
+    backend.ask("Extract.", COMPARE_TEXT, PaperExtraction, json_schema())
+    assert seen[0]["options"]["num_gpu"] == 99
 
 
 def test_quotes_and_matching() -> None:

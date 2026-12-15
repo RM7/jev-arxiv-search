@@ -849,13 +849,15 @@ app.add_typer(extract_app, name="extract")
 
 def _make_extractor(settings: Settings, control: RunControl, extractor: str | None,
                     model: str | None, url: str | None = None,
-                    num_ctx: int | None = None) -> ClaudeCLI | OllamaBackend:
+                    num_ctx: int | None = None,
+                    num_gpu: int | None = None) -> ClaudeCLI | OllamaBackend:
     cfg = settings.extract
     kind = extractor or cfg.extractor
     if kind == "ollama":
         return OllamaBackend(
             url=url or cfg.ollama_url, model=model or cfg.ollama_model,
             num_ctx=num_ctx or cfg.ollama_num_ctx, num_predict=cfg.ollama_num_predict,
+            num_gpu=cfg.ollama_num_gpu if num_gpu is None else num_gpu,
             temperature=cfg.ollama_temperature, seed=cfg.ollama_seed, think=cfg.ollama_think,
         )
     if kind != "claude":
@@ -906,6 +908,9 @@ def extract_run(
         None, "--extractor", help="claude or ollama (default: extract.extractor)"),
     num_ctx: int | None = typer.Option(
         None, "--num-ctx", help="Ollama context in tokens (default: extract.ollama_num_ctx)"),
+    num_gpu: int | None = typer.Option(
+        None, "--num-gpu", help="Ollama model layers on the GPU, e.g. 99 = all; 0 = Ollama "
+        "decides (default: extract.ollama_num_gpu)"),
     backend: str | None = typer.Option(None, "--backend", help="Jev backend (jev or mock)"),
     retry_errors: bool = typer.Option(False, "--retry-errors", help="Retry failed papers"),
     wait_for_reset: bool = typer.Option(
@@ -920,7 +925,8 @@ def extract_run(
     db_path, data, control = _extract_context(settings, data_dir)
     engine = _make_engine(settings, backend)
     cfg = settings.extract
-    claude = _make_extractor(settings, control, extractor, model, num_ctx=num_ctx)
+    claude = _make_extractor(settings, control, extractor, model, num_ctx=num_ctx,
+                             num_gpu=num_gpu)
     email = os.environ.get("UNPAYWALL_EMAIL") or os.environ.get("NCBI_EMAIL") or ""
     if not email:
         typer.echo("Note: UNPAYWALL_EMAIL is not set, the open-access check uses Europe PMC "
@@ -1142,6 +1148,9 @@ def extract_compare(
     name: str | None = typer.Option(None, "--name", help="Run name (default: model name)"),
     num_ctx: int | None = typer.Option(
         None, "--num-ctx", help="Ollama context in tokens (default: extract.ollama_num_ctx)"),
+    num_gpu: int | None = typer.Option(
+        None, "--num-gpu", help="Ollama model layers on the GPU, e.g. 99 = all; 0 = Ollama "
+        "decides (default: extract.ollama_num_gpu)"),
     limit: int = typer.Option(0, "--limit", help="Papers to compare (0 = all Claude papers)"),
     export_only: bool = typer.Option(False, "--export-only", help="Only write the Excel file"),
     data_dir: str | None = typer.Option(None, "--data-dir", help="Data directory"),
@@ -1151,7 +1160,7 @@ def extract_compare(
 
     settings = load_settings()
     db_path, data, control = _extract_context(settings, data_dir)
-    other = _make_extractor(settings, control, extractor, model, url, num_ctx)
+    other = _make_extractor(settings, control, extractor, model, url, num_ctx, num_gpu)
     run = name or other.model
     con = _connect_or_explain(db_path, control)
     try:
@@ -1365,14 +1374,22 @@ def progress(
     else:
         lines = progress_lines("Full-text download", None, 0, 0, 0)
     run = RunControl(data / "extract_work").read_progress()
+    triage = bool(run and run.get("running") and run.get("stage") == "triage")
+    if triage:
+        lines += progress_lines(
+            "Triage (Jev)", {**run, "started_at": run.get("triage_started_at")},
+            run.get("triaged", 0), run.get("candidates", 0),
+            run.get("triaged_at_start", run.get("triaged", 0)),
+            extra=f"{run.get('selected', 0):,} relevant so far")
     if run:
         steps = run.get("done_per_step") or {}
         done, errors = steps.get("claude", 0), run.get("errors_total", 0)
         lines += progress_lines(
             "Extraction", run, done + errors, run.get("selected", 0),
             run.get("done_at_start", done),
-            extra=f"{errors:,} not analyzed or failed" + (
-                f"; at {run['position']}" if run.get("position") else ""))
+            extra="starts after the triage; total = relevant papers so far" if triage else (
+                f"{errors:,} not analyzed or failed"
+                + (f"; at {run['position']}" if run.get("position") else "")))
     else:
         lines += progress_lines("Extraction", None, 0, 0, 0)
     for line in lines:

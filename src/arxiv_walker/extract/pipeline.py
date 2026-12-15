@@ -205,6 +205,15 @@ class ExtractionPipeline:
     async def _triage_until(self, limit: int) -> int:
         """Triage papers in sample order until `limit` relevant ones are selected (0 = all)."""
         triaged = 0
+        count_sql = (
+            "SELECT COUNT(*) FROM extract_papers e WHERE e.duplicate_of IS NULL AND EXISTS ("
+            "SELECT 1 FROM extract_jobs j WHERE j.paper_id = e.paper_id "
+            "AND j.step = 'triage' AND j.status = 'done')"
+        )
+        candidates = self.con.execute(
+            "SELECT COUNT(*) FROM extract_papers WHERE duplicate_of IS NULL").fetchone()[0]
+        triage_started = datetime.now().isoformat(timespec="seconds")
+        triaged_at_start = self.con.execute(count_sql).fetchone()[0]
         # Relevant papers triaged earlier but left out by a smaller limit come first.
         missing = None if limit == 0 else limit - self._selected_count()
         if missing is None or missing > 0:
@@ -251,7 +260,10 @@ class ExtractionPipeline:
                 )
                 set_status(self.con, paper["paper_id"], "triage", "done")
                 triaged += 1
-            self._progress(stage="triage", triaged_now=triaged)
+            self._progress(stage="triage", triaged_now=triaged,
+                           triaged=self.con.execute(count_sql).fetchone()[0],
+                           candidates=candidates, triage_started_at=triage_started,
+                           triaged_at_start=triaged_at_start)
         return triaged
 
     # ---------- per paper ----------
