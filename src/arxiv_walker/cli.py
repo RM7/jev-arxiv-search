@@ -30,6 +30,7 @@ from arxiv_walker.extract.jobs import (
     candidate_papers,
     create_extract_schema,
     log_usage,
+    progress_lines,
     usage_summary,
 )
 from arxiv_walker.extract.ollama_backend import OllamaBackend
@@ -1346,6 +1347,36 @@ def extract_restore(
     typer.echo(f"Restored {db}: " + ", ".join(f"{t} {n}" for t, n in sorted(counts.items())))
     typer.echo("The search index and other collections are not part of a backup; "
                "`extract run` does not need them.")
+
+
+@app.command("progress")
+def progress(
+    data_dir: str | None = typer.Option(None, "--data-dir", help="Data directory"),
+) -> None:
+    """Progress of `fulltext fetch` and `extract run`, also while they run (reads only their
+    progress files, never the database). E.g. `watch -n 60 arxiv-walker progress`."""
+    settings = load_settings()
+    data = Path(_db_path(settings, data_dir)).parent
+    fetch = RunControl(data / "fulltext_work").read_progress()
+    if fetch and "fetched" in fetch:
+        failed = f"{fetch.get('failed', 0):,} failed this run"
+        lines = progress_lines("Full-text download", fetch, fetch["fetched"], fetch["total"],
+                               fetch.get("done_at_start", fetch["fetched"]), extra=failed)
+    else:
+        lines = progress_lines("Full-text download", None, 0, 0, 0)
+    run = RunControl(data / "extract_work").read_progress()
+    if run:
+        steps = run.get("done_per_step") or {}
+        done, errors = steps.get("claude", 0), run.get("errors_total", 0)
+        lines += progress_lines(
+            "Extraction", run, done + errors, run.get("selected", 0),
+            run.get("done_at_start", done),
+            extra=f"{errors:,} not analyzed or failed" + (
+                f"; at {run['position']}" if run.get("position") else ""))
+    else:
+        lines += progress_lines("Extraction", None, 0, 0, 0)
+    for line in lines:
+        typer.echo(line)
 
 
 if __name__ == "__main__":

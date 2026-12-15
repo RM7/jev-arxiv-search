@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 import threading
+import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,6 +23,19 @@ import httpx
 from arxiv_walker.sources.base import HttpSource, SourceError
 
 EPMC_REST = "https://www.ebi.ac.uk/europepmc/webservices/rest"
+NCBI_EFETCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
+# NCBI allows 3 requests/s without an API key and 10 with one, for all threads together.
+_ncbi_lock = threading.Lock()
+_ncbi_last = [0.0]
+
+
+def _has_body(xml: str) -> bool:
+    """True if a JATS file contains article text (not only the front matter)."""
+    try:
+        body = ET.fromstring(xml).find(".//body")
+    except ET.ParseError:
+        return False
+    return body is not None and bool("".join(body.itertext()).strip())
 UNPAYWALL = "https://api.unpaywall.org/v2"
 CROSSREF = "https://api.crossref.org/works"
 # EZB/ZDB availability service ("Journals Online & Print").
@@ -127,7 +142,9 @@ class AccessChecker(HttpSource):
         path = self.xml_dir / f"{pmcid}.xml.gz" if self.xml_dir else None
         if path is not None and path.exists():
             return gzip.decompress(path.read_bytes()).decode()
-        xml = self._get(f"{EPMC_REST}/{pmcid}/fullTextXML")
+        # PubMed Central at NCBI answers in well under a second; Europe PMC often takes a
+        # minute or fails with HTTP 500, so it is only asked when NCBI has no full text.
+        xml = self._ncbi_xml(pmcid) or self._get(f"{EPMC_REST}/{pmcid}/fullTextXML")
         if xml and path is not None:
             # Failed downloads are not stored, so they are tried again next time.
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -135,6 +152,22 @@ class AccessChecker(HttpSource):
             tmp.write_bytes(gzip.compress(xml.encode()))
             tmp.replace(path)
         return xml
+
+    def _ncbi_xml(self, pmcid: str) -> str | None:
+        """JATS XML from PubMed Central (NCBI E-utilities), or None without article text."""
+        key = os.environ.get("NCBI_API_KEY", "")
+        with _ncbi_lock:
+            wait = (0.1 if key else 0.34) - (time.monotonic() - _ncbi_last[0])
+            if wait > 0:
+                self._sleep(wait)
+            _ncbi_last[0] = time.monotonic()
+        params = {"db": "pmc", "id": pmcid, "tool": "arxiv-walker"}
+        if key:
+            params["api_key"] = key
+        if os.environ.get("NCBI_EMAIL"):
+            params["email"] = os.environ["NCBI_EMAIL"]
+        xml = self._get(NCBI_EFETCH, **params)
+        return xml if xml and _has_body(xml) else None
 
     def download(self, url: str, path: Path) -> bool:
         """Save an open-access PDF; False if the link does not deliver a PDF."""

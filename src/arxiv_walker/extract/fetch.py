@@ -110,6 +110,15 @@ def run_fetch(
     if limit > 0:
         todo = todo[: max(0, limit - done)]
     result = FetchResult(total_done=done, total=len(papers))
+    started = datetime.now().isoformat(timespec="seconds")
+
+    def progress(running: bool) -> None:
+        control.write_progress(collection=collection, fetched=result.total_done,
+                               total=len(papers), failed=result.failed, running=running,
+                               started_at=started, done_at_start=done,
+                               paused=result.paused)
+
+    progress(True)
 
     local = threading.local()
 
@@ -136,9 +145,9 @@ def run_fetch(
                 else:
                     result.failed += 1
             result.total_done = done + result.fetched + result.failed
-            control.write_progress(collection=collection, fetched=result.total_done,
-                                   total=len(papers), failed=result.failed)
+            progress(True)
             echo(f"  fetched {result.total_done}/{len(papers)} ({result.failed} failed)")
+    progress(False)
     return result
 
 

@@ -434,3 +434,46 @@ def usage_summary(con: duckdb.DuckDBPyConnection, total_papers: int) -> dict[str
         "hours_without_limits": hours_unlimited,
         "hours_with_limits": remaining / limited if limited else None,
     }
+
+
+def _bar(done: int, total: int, width: int = 30) -> str:
+    share = done / total if total else 0.0
+    filled = round(share * width)
+    return f"[{'#' * filled}{'.' * (width - filled)}] {done:,}/{total:,} ({share:.0%})"
+
+
+def _duration(hours: float) -> str:
+    if hours < 1:
+        return f"{hours * 60:.0f} min"
+    return f"{hours:.1f} h" if hours < 48 else f"{hours / 24:.1f} days"
+
+
+def _since(stamp: str | None, now: datetime) -> float | None:
+    """Hours since an ISO time stamp."""
+    if not stamp:
+        return None
+    return (now - datetime.fromisoformat(stamp)).total_seconds() / 3600
+
+
+def progress_lines(title: str, data: dict[str, Any] | None, done: int, total: int,
+                   done_at_start: int, now: datetime | None = None,
+                   extra: str = "") -> list[str]:
+    """Bar, rate, time left and whether the run still writes progress."""
+    if data is None:
+        return [f"{title}: not started"]
+    now = now or datetime.now()
+    lines = [f"{title}: {_bar(done, total)}" + (f"  {extra}" if extra else "")]
+    age = _since(data.get("updated_at"), now)
+    if data.get("running"):
+        state = "running" if age is None or age < 0.25 else (
+            f"no update for {_duration(age)}: stopped or stuck?")
+    else:
+        state = "paused: " + data["paused"] if data.get("paused") else "finished"
+    hours = _since(data.get("started_at"), now)
+    rate = ""
+    if data.get("running") and hours and done > done_at_start:
+        per_hour = (done - done_at_start) / hours
+        rate = f", {per_hour:,.1f}/h, about {_duration((total - done) / per_hour)} left"
+    lines.append(f"  {state}{rate} (updated {data.get('updated_at', '-')})")
+    return lines
+

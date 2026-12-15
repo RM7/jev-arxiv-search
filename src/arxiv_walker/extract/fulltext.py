@@ -227,6 +227,8 @@ def jats_body(xml_text: str) -> str:
 
     Introduction to conclusion, with tables and figure captions. Abstract, references
     and acknowledgements are outside the body (the abstract is added by the pipeline).
+    Figures and tables that a file keeps outside the body (`floats-group`, as in the
+    XML from NCBI) follow at the end.
     """
     try:
         root = ET.fromstring(xml_text)
@@ -246,6 +248,11 @@ def jats_body(xml_text: str) -> str:
             text = collapse_ws(" ".join(child.itertext()))
             if text:
                 parts.append(text)
+    floats = root.find(".//floats-group")
+    if floats is not None:
+        text = "\n".join(t for t in (collapse_ws(" ".join(f.itertext())) for f in floats) if t)
+        if text:
+            parts.append(f"## Figures and tables\n{text}")
     return "\n\n".join(parts)
 
 

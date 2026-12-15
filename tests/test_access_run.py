@@ -229,3 +229,42 @@ def test_fetch_stores_full_texts_once(con, tmp_path: Path, monkeypatch) -> None:
     text_chars = dict(con.execute("SELECT paper_id, text_chars FROM paper_fulltext").fetchall())
     expected = fulltext.compose_text("T", "A", fulltext.jats_body(JATS), "Full text")
     assert text_chars["pmid:1"] == len(expected)
+
+
+NCBI_JATS = """<pmc-articleset><article><front><article-meta><title-group>
+<article-title>T</article-title></title-group></article-meta></front><body>
+<sec><title>Results</title><p>Theta power was higher (Table 1).</p></sec></body>
+<floats-group><table-wrap><label>Table 1</label><table><tr><td>theta</td><td>0.42</td></tr>
+</table></table-wrap><fig><label>Figure 1</label><caption><p>Spectra.</p></caption></fig>
+</floats-group></article></pmc-articleset>"""
+
+NCBI_NO_TEXT = """<pmc-articleset><article><front><article-meta><title-group>
+<article-title>T</article-title></title-group></article-meta></front>
+<!--The publisher of this article does not allow downloading of the full text in XML form.-->
+</article></pmc-articleset>"""
+
+
+def test_jats_body_keeps_figures_and_tables_kept_outside_the_body() -> None:
+    text = fulltext.jats_body(NCBI_JATS)
+    assert text.startswith("## Results\nResults Theta power was higher")
+    assert "## Figures and tables\nTable 1 theta 0.42\nFigure 1 Spectra." in text
+
+
+def test_pmc_xml_comes_from_ncbi_and_europe_pmc_only_without_text(tmp_path: Path) -> None:
+    asked: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        asked.append(host)
+        if host == "eutils.ncbi.nlm.nih.gov":
+            pmcid = request.url.params["id"]
+            return httpx.Response(200, text=NCBI_JATS if pmcid == "PMC1" else NCBI_NO_TEXT)
+        return httpx.Response(200, text=JATS)
+
+    access = AccessChecker({}, _transport=httpx.MockTransport(handler), _sleep=lambda s: None)
+    access.xml_dir = tmp_path
+    assert "floats-group" in access.epmc_fulltext_xml("PMC1")
+    assert asked == ["eutils.ncbi.nlm.nih.gov"]
+    # NCBI has only the front matter (publisher does not allow XML): Europe PMC is asked.
+    assert "Asymmetry was reduced" in access.epmc_fulltext_xml("PMC2")
+    assert asked[1:] == ["eutils.ncbi.nlm.nih.gov", "www.ebi.ac.uk"]

@@ -156,6 +156,9 @@ class ExtractionPipeline:
         self.echo = echo
         self.vocabulary = vocabulary
         self.backup = backup
+        # For the rate in `progress`: the extraction loop's start and what was done before.
+        self._started: str | None = None
+        self._done_at_start = 0
         self.system_prompt = extraction_prompt(claude.list_first)
         self.schema = json_schema(claude.list_first)
         create_extract_schema(con)
@@ -261,10 +264,16 @@ class ExtractionPipeline:
         counts = dict(self.con.execute(
             "SELECT step, COUNT(*) FROM extract_jobs WHERE status = 'done' GROUP BY 1"
         ).fetchall())
+        errors = self.con.execute(
+            "SELECT COUNT(*) FROM extract_jobs WHERE step = 'claude' AND status = 'error'"
+        ).fetchone()[0]
         self.control.write_progress(
             running=True,
             selected=self._selected_count(),
             done_per_step=counts,
+            errors_total=errors,
+            started_at=self._started,
+            done_at_start=self._done_at_start,
             **extra,
         )
 
@@ -570,6 +579,10 @@ class ExtractionPipeline:
                 ).fetchall()
             ]
             result.selected = self._selected_count()
+            self._started = datetime.now().isoformat(timespec="seconds")
+            self._done_at_start = self.con.execute(
+                "SELECT COUNT(*) FROM extract_jobs WHERE step = 'claude' AND status = 'done'"
+            ).fetchone()[0]
             for i, paper in enumerate(self._papers(todo), 1):
                 self._check_stop()
                 self.echo(f"[{i}/{len(todo)}] {paper['paper_id']}  {paper['title'][:80]}")
@@ -592,6 +605,9 @@ class ExtractionPipeline:
                 running=False, paused=result.paused, reset=result.reset,
                 selected=self._selected_count(), completed_this_run=result.completed,
                 errors=result.errors,
+                done_per_step=dict(self.con.execute(
+                    "SELECT step, COUNT(*) FROM extract_jobs WHERE status = 'done' GROUP BY 1"
+                ).fetchall()),
             )
         return result
 

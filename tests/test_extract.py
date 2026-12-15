@@ -625,6 +625,31 @@ def test_checkpoint_backs_up_and_resends_failed_paper_metadata(env: dict[str, An
     assert len(list((tmp_path / "bak").glob("extract_backup_*"))) == 1
 
 
+def test_progress_shows_rate_time_left_and_a_stuck_run() -> None:
+    from arxiv_walker.extract.jobs import progress_lines
+
+    now = datetime(2026, 12, 15, 12, 0, 0)
+    data = {"running": True, "started_at": "2026-12-15T10:00:00",
+            "updated_at": "2026-12-15T11:59:00"}
+    lines = progress_lines("Download", data, 1400, 13400, 1000, now=now)
+    assert "1,400/13,400 (10%)" in lines[0]
+    # 400 in 2 hours: 200/h, 12,000 left: 60 h.
+    assert lines[1].startswith("  running, 200.0/h, about 2.5 days left")
+    data["updated_at"] = "2026-12-15T11:00:00"
+    assert "no update for 1.0 h" in progress_lines("Download", data, 1400, 13400, 1000,
+                                                    now=now)[1]
+    assert progress_lines("Download", None, 0, 0, 0) == ["Download: not started"]
+    assert "paused: stopped by user" in progress_lines(
+        "Download", {"running": False, "paused": "stopped by user"}, 5, 10, 0, now=now)[1]
+
+
+def test_run_writes_progress_for_the_progress_command(env: dict[str, Any]) -> None:
+    run_pipeline(env["pipeline"](), limit=10, seed=1)
+    data = env["control"].read_progress()
+    assert data["running"] is False and data["done_per_step"]["claude"] == 3
+    assert data["selected"] == 3
+
+
 def test_usage_is_measured_and_extrapolated(env: dict[str, Any]) -> None:
     run_pipeline(env["pipeline"](), limit=10, seed=1)
     con = env["con"]
