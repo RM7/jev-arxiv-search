@@ -59,6 +59,19 @@ class ExtractConfig(BaseModel):
     # Model layers on the GPU; 0 lets Ollama decide. A larger value (e.g. 99 = all) keeps
     # Ollama from moving layers to the CPU, but fails to load if the GPU memory runs out.
     ollama_num_gpu: int = 0
+    # A paper without an answer within this time is a Gemma error (to the fallback, if
+    # set); a few in a row pause the run, since then Ollama itself is stuck.
+    ollama_timeout_sec: float = 900.0
+    # When the Ollama model fails on a paper (does not fit the context, answer cut, no
+    # answer), Claude extracts it: "claude" or "none" (`extract run --fallback`). Only while
+    # the Claude Code plan is below both limits (in percent, as Claude reports them);
+    # otherwise the paper waits for Claude and the run goes on with Gemma.
+    fallback_model: str = "none"
+    claude_max_five_hour_util: float = 70.0
+    claude_max_seven_day_util: float = 60.0
+    # Longest text the fallback gets: a longer one is mostly a whole journal issue or
+    # abstract book, not one article. It stays an error; add the article's PDF instead.
+    fallback_max_chars: int = 200_000
     # Temperature 0 and a fixed seed: the same text gives the same extraction.
     ollama_temperature: float = 0.0
     ollama_seed: int = 42

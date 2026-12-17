@@ -25,7 +25,7 @@ EXTRACT_DDL = [
     CREATE TABLE IF NOT EXISTS extract_jobs (
         paper_id VARCHAR,
         step VARCHAR,
-        status VARCHAR,          -- pending / done / error
+        status VARCHAR,          -- pending / done / error / waiting (for the fallback)
         attempts INTEGER,
         message VARCHAR,
         updated_at TIMESTAMP,
@@ -141,6 +141,8 @@ EXTRACT_DDL = [
     # Length of the text the extraction model got (title, abstract, full text).
     "ALTER TABLE extract_papers ADD COLUMN IF NOT EXISTS text_chars BIGINT",
     "ALTER TABLE extract_papers ADD COLUMN IF NOT EXISTS found_biomarkers VARCHAR",
+    # Why the fallback model (Claude) extracts the paper: how the Ollama model failed on it.
+    "ALTER TABLE extract_papers ADD COLUMN IF NOT EXISTS fallback_reason VARCHAR",
     # Cost of the run per paper and step: Claude tokens and limit utilization, Jev requests.
     """
     CREATE TABLE IF NOT EXISTS extract_usage (

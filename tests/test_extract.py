@@ -28,7 +28,7 @@ from arxiv_walker.extract.compare import (
     quote_in_text,
     run_compare,
 )
-from arxiv_walker.extract.export import export_xlsx, import_xlsx
+from arxiv_walker.extract.export import collect, export_xlsx, import_xlsx
 from arxiv_walker.extract.jobs import (
     RunControl,
     create_extract_schema,
@@ -1172,3 +1172,149 @@ def test_only_a_list_first_backend_gets_the_list() -> None:
     # A Claude answer without the list is still a valid extraction.
     assert PaperExtraction.model_validate(
         {"covariates": [], "biomarkers": []}).found_biomarkers == []
+
+
+# ---------- Claude as fallback for papers the Ollama model fails on ----------
+
+def _gemma(behaviour: dict[str, str], calls: list[str]) -> OllamaBackend:
+    """Ollama per paper (by a word of its title): 'ok', 'cut' (answer too long) or 'hang'."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        text = json.loads(request.content)["messages"][1]["content"]
+        word = next((w for w in behaviour if w in text), "")
+        calls.append(word)
+        kind = behaviour.get(word, "ok")
+        if kind == "hang":
+            raise httpx.ReadTimeout("no answer", request=request)
+        if kind == "cut":
+            return httpx.Response(200, json=_reply('{"biomarkers": [', done_reason="length"))
+        return httpx.Response(200, json=_reply(EXTRACTION))
+
+    return OllamaBackend(_transport=httpx.MockTransport(handler))
+
+
+def _fallback_pipeline(env: dict[str, Any], gemma: OllamaBackend,
+                       settings: Settings | None = None, fallback: bool = True):
+    claude = ClaudeCLI(env["control"].work_dir, claude_bin=str(env["fake"] / "claude"))
+    return ExtractionPipeline(env["con"], settings or Settings(), env["engine"], gemma,
+                              _no_network(), env["control"], env["tmp"], echo=lambda s: None,
+                              fallback=claude if fallback else None)
+
+
+def _versions(con) -> dict[str, str]:
+    return dict(con.execute(
+        "SELECT paper_id, split_part(extraction_version, ' / ', 1) FROM extract_papers "
+        "WHERE extraction_version IS NOT NULL").fetchall())
+
+
+def test_claude_extracts_what_gemma_fails_on(env: dict[str, Any]) -> None:
+    calls: list[str] = []
+    gemma = _gemma({"schizophrenia": "cut", "microstates": "hang"}, calls)
+    result = run_pipeline(_fallback_pipeline(env, gemma), limit=10, seed=1)
+    con = env["con"]
+    assert result.completed == 3 and not result.errors and not result.waiting
+    assert _versions(con) == {"pmid:1": "ollama-gemma4:26b", "pmid:2": "claude-sonnet",
+                              "pmid:5": "claude-sonnet"}
+    assert _calls(env["fake"]) == 2
+    reasons = dict(con.execute("SELECT paper_id, fallback_reason FROM extract_papers "
+                               "WHERE fallback_reason IS NOT NULL").fetchall())
+    assert "answer cut" in reasons["pmid:2"] and "no answer from Ollama" in reasons["pmid:5"]
+    # Both models are in the export, with the reason for the fallback.
+    data = collect(con)
+    rows = {r["paper_id"]: r for r in data["Papers"]}
+    assert rows["pmid:1"]["extraction_model"] == "gemma4:26b"
+    assert rows["pmid:1"]["extraction_route"] == "primary model"
+    assert rows["pmid:2"]["extraction_model"] == "claude-sonnet"
+    assert rows["pmid:2"]["extraction_route"].startswith("fallback after: ollama-gemma4:26b")
+    assert {r["extraction_model"] for r in data["Biomarkers"]} == {"gemma4:26b",
+                                                                   "claude-sonnet"}
+
+
+def test_paper_too_long_for_gemma_goes_to_claude_without_asking_gemma(
+        env: dict[str, Any]) -> None:
+    calls: list[str] = []
+    gemma = _gemma({}, calls)
+    gemma.num_ctx = 9000  # nothing fits
+    result = run_pipeline(_fallback_pipeline(env, gemma), limit=10, seed=1)
+    assert result.completed == 3 and calls == [] and _calls(env["fake"]) == 3
+
+
+def test_texts_too_long_for_the_fallback_stay_errors(env: dict[str, Any]) -> None:
+    calls: list[str] = []
+    gemma = _gemma({}, calls)
+    gemma.num_ctx = 9000
+    settings = Settings()
+    settings.extract.fallback_max_chars = 10
+    result = run_pipeline(_fallback_pipeline(env, gemma, settings), limit=10, seed=1)
+    assert len(result.errors) == 3 and _calls(env["fake"]) == 0
+    message = env["con"].execute("SELECT message FROM extract_jobs WHERE step = 'claude' "
+                                 "LIMIT 1").fetchone()[0]
+    assert message.startswith("too long for the fallback") and "needs num_ctx" in message
+
+
+def test_papers_wait_while_claude_is_above_the_limit(env: dict[str, Any]) -> None:
+    con = env["con"]
+    create_extract_schema(con)
+    future = int(datetime(2030, 1, 1).timestamp())
+    con.execute("INSERT INTO extract_usage (logged_at, step, five_hour_util, five_hour_resets, "
+                "seven_day_util, seven_day_resets) VALUES (now(), 'vocabulary', 0.8, ?, 0.1, ?)",
+                [future, future])
+    calls: list[str] = []
+    gemma = _gemma({"schizophrenia": "cut"}, calls)
+    result = run_pipeline(_fallback_pipeline(env, gemma), limit=10, seed=1)
+    assert result.waiting == ["pmid:2"] and result.completed == 2 and _calls(env["fake"]) == 0
+    assert con.execute("SELECT status FROM extract_jobs WHERE paper_id = 'pmid:2' "
+                       "AND step = 'claude'").fetchone() == ("waiting",)
+    # A higher limit (e.g. at the weekend): the waiting paper goes to Claude, without Gemma.
+    settings = Settings()
+    settings.extract.claude_max_five_hour_util = 90
+    calls.clear()
+    result = run_pipeline(_fallback_pipeline(env, gemma, settings), limit=10, seed=1)
+    assert result.completed == 1 and calls == [] and _calls(env["fake"]) == 1
+    assert _versions(con)["pmid:2"] == "claude-sonnet"
+
+
+def test_claude_usage_limit_lets_papers_wait_and_gemma_go_on(env: dict[str, Any]) -> None:
+    (env["fake"] / "mode").write_text("limit")
+    calls: list[str] = []
+    gemma = _gemma({"schizophrenia": "cut", "microstates": "cut"}, calls)
+    result = run_pipeline(_fallback_pipeline(env, gemma), limit=10, seed=1)
+    assert not result.paused and result.completed == 1
+    assert sorted(result.waiting) == ["pmid:2", "pmid:5"]
+    assert _calls(env["fake"]) == 1  # not asked again until the reset
+
+
+def test_retry_sends_cut_answers_straight_to_claude(env: dict[str, Any]) -> None:
+    calls: list[str] = []
+    gemma = _gemma({"schizophrenia": "cut"}, calls)
+    result = run_pipeline(_fallback_pipeline(env, gemma, fallback=False), limit=10, seed=1)
+    assert result.errors == ["pmid:2"]
+    calls.clear()
+    result = run_pipeline(_fallback_pipeline(env, gemma), limit=10, seed=1, retry_errors=True)
+    assert result.completed == 1 and calls == [] and _calls(env["fake"]) == 1
+
+
+def test_ollama_stuck_on_every_paper_pauses_the_run(env: dict[str, Any]) -> None:
+    calls: list[str] = []
+    gemma = _gemma({"EEG": "hang"}, calls)
+    pipeline = _fallback_pipeline(env, gemma, fallback=False)
+    # A third paper so that three time out in a row.
+    env["con"].execute("INSERT INTO papers (paper_id, source, title, abstract, has_abstract, "
+                       "is_preprint) VALUES ('pmid:6', 'pubmed', 'Sleep EEG spindles', 'A.', "
+                       "true, false)")
+    env["con"].execute("INSERT INTO collection_members VALUES ('eeg_biomarker_pubmed', 'pmid:6')")
+    result = run_pipeline(pipeline, limit=10, seed=1)
+    assert "without an answer from Ollama" in result.paused and len(result.errors) == 2
+
+
+def test_export_lists_every_paper_not_extracted_with_the_reason(env: dict[str, Any]) -> None:
+    calls: list[str] = []
+    gemma = _gemma({"schizophrenia": "cut"}, calls)
+    run_pipeline(_fallback_pipeline(env, gemma, fallback=False), limit=10, seed=1)
+    data = collect(env["con"])
+    status = {r["paper_id"]: r["status"] for r in data["Not extracted"]}
+    assert status == {"pmid:2": "answer cut", "pmid:3": "not relevant (triage)",
+                      "pmid:4": "duplicate"}
+    row = next(r for r in data["Not extracted"] if r["paper_id"] == "pmid:2")
+    assert row["reason"].startswith("answer cut") and row["triage_relevant_p"] is not None
+    assert all(r["triage_relevant_p"] is not None for r in data["Papers"])

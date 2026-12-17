@@ -859,6 +859,7 @@ def _make_extractor(settings: Settings, control: RunControl, extractor: str | No
             num_ctx=num_ctx or cfg.ollama_num_ctx, num_predict=cfg.ollama_num_predict,
             num_gpu=cfg.ollama_num_gpu if num_gpu is None else num_gpu,
             temperature=cfg.ollama_temperature, seed=cfg.ollama_seed, think=cfg.ollama_think,
+            timeout_sec=cfg.ollama_timeout_sec,
         )
     if kind != "claude":
         typer.echo(f"Error: unknown extractor '{kind}' (use claude or ollama)", err=True)
@@ -912,6 +913,15 @@ def extract_run(
         None, "--num-gpu", help="Ollama model layers on the GPU, e.g. 99 = all; 0 = Ollama "
         "decides (default: extract.ollama_num_gpu)"),
     backend: str | None = typer.Option(None, "--backend", help="Jev backend (jev or mock)"),
+    fallback: str | None = typer.Option(
+        None, "--fallback", help="Model for papers the Ollama model fails on: claude or none "
+        "(default: extract.fallback_model)"),
+    claude_max_5h: float | None = typer.Option(
+        None, "--claude-max-5h", help="Fallback only below this 5-hour usage in percent "
+        "(default: extract.claude_max_five_hour_util)"),
+    claude_max_week: float | None = typer.Option(
+        None, "--claude-max-week", help="Fallback only below this weekly usage in percent "
+        "(default: extract.claude_max_seven_day_util)"),
     retry_errors: bool = typer.Option(False, "--retry-errors", help="Retry failed papers"),
     wait_for_reset: bool = typer.Option(
         False, "--wait-for-reset", help="When the Claude quota is used up, wait and continue"
@@ -927,6 +937,20 @@ def extract_run(
     cfg = settings.extract
     claude = _make_extractor(settings, control, extractor, model, num_ctx=num_ctx,
                              num_gpu=num_gpu)
+    if claude_max_5h is not None:
+        cfg.claude_max_five_hour_util = claude_max_5h
+    if claude_max_week is not None:
+        cfg.claude_max_seven_day_util = claude_max_week
+    fallback_kind = fallback or cfg.fallback_model
+    if fallback_kind not in ("claude", "none"):
+        typer.echo(f"Error: unknown fallback '{fallback_kind}' (use claude or none)", err=True)
+        raise typer.Exit(1)
+    fallback_model = None
+    if fallback_kind == "claude" and isinstance(claude, OllamaBackend):
+        fallback_model = _make_extractor(settings, control, "claude", None)
+        typer.echo(f"Fallback: {fallback_model.version_tag} below "
+                   f"{cfg.claude_max_five_hour_util:.0f} % (5 hours) and "
+                   f"{cfg.claude_max_seven_day_util:.0f} % (week) of the Claude plan.")
     email = os.environ.get("UNPAYWALL_EMAIL") or os.environ.get("NCBI_EMAIL") or ""
     if not email:
         typer.echo("Note: UNPAYWALL_EMAIL is not set, the open-access check uses Europe PMC "
@@ -956,7 +980,7 @@ def extract_run(
         try:
             pipeline = ExtractionPipeline(
                 con, settings, engine, claude, access, control, data, echo=typer.echo,
-                vocabulary=vocabulary, backup=backup,
+                vocabulary=vocabulary, backup=backup, fallback=fallback_model,
             )
             result = run_pipeline(pipeline, limit, seed, retry_errors)
         finally:
@@ -970,6 +994,9 @@ def extract_run(
         )
         if result.errors:
             typer.echo(f"Failed: {', '.join(result.errors)} (retry with --retry-errors)")
+        if result.waiting:
+            typer.echo(f"Waiting for Claude: {len(result.waiting)} papers; the next "
+                       "`extract run --fallback claude` takes them first.")
         if not result.paused:
             typer.echo("Done. Export with `arxiv-walker extract export --xlsx <file>`.")
             return
@@ -1030,8 +1057,10 @@ def extract_status(
             counts = dict(con.execute(
                 "SELECT status, COUNT(*) FROM extract_jobs WHERE step = ? GROUP BY 1", [step]
             ).fetchall())
+            waiting = counts.get("waiting", 0)
             typer.echo(
                 f"  {step:11} done {counts.get('done', 0):6}  error {counts.get('error', 0):4}"
+                + (f"  waiting for Claude {waiting}" if waiting else "")
             )
         n_findings = con.execute("SELECT COUNT(*) FROM extract_findings").fetchone()[0]
         typer.echo(f"Biomarker rows: {n_findings}")
@@ -1101,7 +1130,7 @@ def extract_export(
         if kind != "none":
             create_extract_schema(con)
             _build_vocabulary(con, settings, control, kind, model, url, exit_on_pause=False)
-        counts = export_xlsx(con, Path(xlsx))
+        counts = export_xlsx(con, Path(xlsx), settings.extract.triage_threshold)
     finally:
         con.close()
     typer.echo(f"Written {xlsx}: " + ", ".join(f"{k} {v}" for k, v in counts.items()))
@@ -1384,11 +1413,13 @@ def progress(
     if run:
         steps = run.get("done_per_step") or {}
         done, errors = steps.get("claude", 0), run.get("errors_total", 0)
+        waiting = run.get("waiting_total", 0)
         lines += progress_lines(
             "Extraction", run, done + errors, run.get("selected", 0),
             run.get("done_at_start", done),
             extra="starts after the triage; total = relevant papers so far" if triage else (
                 f"{errors:,} not analyzed or failed"
+                + (f", {waiting:,} waiting for Claude" if waiting else "")
                 + (f"; at {run['position']}" if run.get("position") else "")))
     else:
         lines += progress_lines("Extraction", None, 0, 0, 0)

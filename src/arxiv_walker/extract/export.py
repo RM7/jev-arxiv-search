@@ -20,10 +20,11 @@ YES_NO = '"no,yes"'
 
 PAPER_COLUMNS = [
     "paper_id", "first_author", "authors", "title", "year", "journal", "doi", "link",
-    "is_review", "is_review_conf", "covariates_checked", "covariates_checked_conf",
+    "triage_relevant_p", "is_review", "is_review_conf", "covariates_checked",
+    "covariates_checked_conf",
     "covariates", "paradigm", "paradigm_conf", "fulltext_access", "access_url",
-    "analysis_basis", "text_chars", "duplicates", "n_biomarkers", "extraction_version",
-    "verified", "notes",
+    "analysis_basis", "text_chars", "duplicates", "n_biomarkers", "extraction_model",
+    "extraction_route", "extraction_version", "verified", "notes",
 ]
 
 BIOMARKER_COLUMNS = [
@@ -40,8 +41,28 @@ BIOMARKER_COLUMNS = [
     "associated_symptoms", "associated_symptoms_provenance",
     "evidence_quote", "quote_in_text", "cites_other_work", "without_result",
     "claude_confidence", "paradigm", "covariates", "is_review",
-    "analysis_basis", "extraction_version", "verified", "notes",
+    "analysis_basis", "extraction_model", "extraction_route", "extraction_version",
+    "verified", "notes",
 ]
+
+# Every candidate paper without extracted biomarkers, with the reason.
+NOT_EXTRACTED_COLUMNS = [
+    "paper_id", "first_author", "title", "year", "journal", "doi", "link", "status", "reason",
+    "triage_relevant_p", "is_review", "text_chars",
+]
+
+# Status of a failed extraction, by the start of its message.
+ERROR_STATUS = (
+    ("too long for the fallback", "too long for the fallback"),
+    ("needs num_ctx", "too long for the context"),
+    ("answer cut", "answer cut"),
+    ("full text has", "text over max_fulltext_chars"),
+    ("no full text", "no full text"),
+    ("full text (", "no full text"),
+    ("Claude fallback failed", "fallback failed"),
+    ("no answer from Ollama", "no answer"),
+    ("invalid output", "invalid output"),
+)
 
 VOCAB_COLUMNS = ["canonical_name", "aliases", "signal_domain", "n_papers", "projects", "notes"]
 HIERARCHY_COLUMNS = ["process_type", "process", "higher_order_process"]
@@ -84,6 +105,21 @@ def _authors(authors_json: str | None) -> tuple[str, str]:
     return (f"{first} et al." if len(names) > 1 else first), "; ".join(n for n, _ in names)
 
 
+def _model(version: str | None) -> str:
+    """Model from the extraction version, e.g. 'ollama-gemma4:26b / prompt v3 / ...'."""
+    tag = (version or "").split(" / ")[0]
+    for prefix in ("ollama-", "claude-"):
+        if tag.startswith(prefix):
+            return tag if prefix == "claude-" else tag.removeprefix(prefix)
+    return tag
+
+
+def _route(version: str | None, fallback_reason: str | None) -> str:
+    if not version:
+        return ""
+    return f"fallback after: {fallback_reason}" if fallback_reason else "primary model"
+
+
 def _yes_no(p: float | None) -> str:
     return "" if p is None else ("yes" if p >= 0.5 else "no")
 
@@ -97,13 +133,62 @@ def _p_yes(p: float | None) -> float | None:
     return None if p is None else round(max(p, 1 - p), 2)
 
 
-def collect(con: duckdb.DuckDBPyConnection) -> dict[str, list[dict[str, Any]]]:
-    papers = con.execute(
+def _not_extracted(con: duckdb.DuckDBPyConnection, extracted: set[str],
+                   triage_threshold: float) -> list[dict[str, Any]]:
+    rows = []
+    for (pid, authors_json, title, year, journal, doi, pmid, pmcid, dup, selected, rel_p,
+         review_p, text_chars, job_status, message) in con.execute(
         """
         SELECT e.paper_id, p.authors_json, p.title, year(p.submitted_at), p.journal_ref, p.doi,
-               p.pmid, p.pmcid, e.is_review_p, e.covariates_checked_p, e.covariates, e.paradigm,
+               p.pmid, p.pmcid, e.duplicate_of, e.selected, e.relevant_p, e.is_review_p,
+               e.text_chars, j.status, j.message
+        FROM extract_papers e JOIN papers p ON p.paper_id = e.paper_id
+        LEFT JOIN extract_jobs j ON j.paper_id = e.paper_id AND j.step = 'claude'
+        ORDER BY e.sample_rank
+        """
+    ).fetchall():
+        if pid in extracted and job_status == "done":
+            continue
+        reason = message or ""
+        if dup:
+            status, reason = "duplicate", f"duplicate of {dup}"
+        elif rel_p is None:
+            status = "not triaged yet"
+        elif not selected:
+            status = ("not relevant (triage)" if rel_p < triage_threshold
+                      else "relevant, not selected (--limit)")
+        elif job_status == "error":
+            status = next((s for start, s in ERROR_STATUS if reason.startswith(start)), "error")
+        elif job_status == "waiting":
+            status = "waiting for Claude"
+        else:
+            status = "not processed yet"
+        rows.append({
+            "paper_id": pid, "first_author": _authors(authors_json)[0], "title": title,
+            "year": year, "journal": journal or "", "doi": doi or "",
+            "link": _link(pmid or "", doi or "", pmcid or ""), "status": status,
+            "reason": reason, "triage_relevant_p": _conf(rel_p),
+            "is_review": _yes_no(review_p), "text_chars": text_chars,
+        })
+    return rows
+
+
+def collect(con: duckdb.DuckDBPyConnection,
+            triage_threshold: float = 0.5) -> dict[str, list[dict[str, Any]]]:
+    """All sheets; `triage_threshold` (extract.triage_threshold) only words the status of
+    papers Jev rated."""
+    # A database exported read-only before its first run with the fallback lacks the column.
+    has_fallback = con.execute(
+        "SELECT COUNT(*) FROM duckdb_columns() WHERE table_name = 'extract_papers' "
+        "AND column_name = 'fallback_reason'").fetchone()[0]
+    fallback_col = "e.fallback_reason" if has_fallback else "NULL"
+    papers = con.execute(
+        f"""
+        SELECT e.paper_id, p.authors_json, p.title, year(p.submitted_at), p.journal_ref, p.doi,
+               p.pmid, p.pmcid, e.relevant_p, e.is_review_p, e.covariates_checked_p,
+               e.covariates, e.paradigm,
                e.paradigm_conf, e.fulltext_access, e.access_url, e.analysis_basis,
-               e.extraction_version, e.verified, e.notes, e.text_chars,
+               e.extraction_version, e.verified, e.notes, e.text_chars, {fallback_col},
                (SELECT string_agg(d.paper_id, '; ') FROM extract_papers d
                 WHERE d.duplicate_of = e.paper_id),
                (SELECT COUNT(*) FROM extract_findings f WHERE f.paper_id = e.paper_id)
@@ -116,14 +201,15 @@ def collect(con: duckdb.DuckDBPyConnection) -> dict[str, list[dict[str, Any]]]:
     ).fetchall()
     paper_rows: list[dict[str, Any]] = []
     by_id: dict[str, dict[str, Any]] = {}
-    for (pid, authors_json, title, year, journal, doi, pmid, pmcid, review_p, cov_p, cov,
+    for (pid, authors_json, title, year, journal, doi, pmid, pmcid, rel_p, review_p, cov_p, cov,
          paradigm, paradigm_conf, access, access_url, basis, version, verified, notes,
-         text_chars, dups, n) in papers:
+         text_chars, fallback_reason, dups, n) in papers:
         first, authors = _authors(authors_json)
         row = {
             "paper_id": pid, "first_author": first, "authors": authors, "title": title,
             "year": year, "journal": journal or "", "doi": doi or "",
             "link": _link(pmid or "", doi or "", pmcid or ""),
+            "triage_relevant_p": _conf(rel_p),
             "is_review": _yes_no(review_p), "is_review_conf": _p_yes(review_p),
             "covariates_checked": _yes_no(cov_p), "covariates_checked_conf": _p_yes(cov_p),
             "covariates": cov or "", "paradigm": paradigm or "",
@@ -131,6 +217,8 @@ def collect(con: duckdb.DuckDBPyConnection) -> dict[str, list[dict[str, Any]]]:
             "access_url": access_url or "", "analysis_basis": basis or "",
             "text_chars": text_chars,
             "duplicates": dups or "", "n_biomarkers": n, "extraction_version": version or "",
+            "extraction_model": _model(version),
+            "extraction_route": _route(version, fallback_reason),
             "verified": verified or "no", "notes": notes or "",
         }
         paper_rows.append(row)
@@ -152,7 +240,8 @@ def collect(con: duckdb.DuckDBPyConnection) -> dict[str, list[dict[str, Any]]]:
         if paper is None:
             continue
         row = {c: paper[c] for c in ("first_author", "year", "title", "doi", "link",
-                                     "paradigm", "covariates", "is_review", "analysis_basis")}
+                                     "paradigm", "covariates", "is_review", "analysis_basis",
+                                     "extraction_model", "extraction_route")}
         row.update({c: f.get(c) for c in BIOMARKER_COLUMNS if c in f})
         row["display_name"] = display_name(f)
         row["canonical_name"] = alias_map.get(f["biomarker"], "")
@@ -181,7 +270,10 @@ def collect(con: duckdb.DuckDBPyConnection) -> dict[str, list[dict[str, Any]]]:
     projects = [{"project": r[0]} for r in con.execute(
         "SELECT project FROM extract_projects ORDER BY 1"
     ).fetchall()]
-    return {"Biomarkers": biomarker_rows, "Papers": paper_rows, "Vocabulary": vocab,
+    # Papers without full text are in both sheets: in Papers as not analyzed, here with why.
+    not_extracted = _not_extracted(con, set(by_id), triage_threshold)
+    return {"Biomarkers": biomarker_rows, "Papers": paper_rows,
+            "Not extracted": not_extracted, "Vocabulary": vocab,
             "Process hierarchy": hier, "Projects": projects}
 
 
@@ -214,12 +306,14 @@ def _dropdown(ws: Any, column: str, columns: list[str], formula: str, strict: bo
     dv.add(f"{letter}2:{letter}{max(ws.max_row, 2) + 1000}")
 
 
-def export_xlsx(con: duckdb.DuckDBPyConnection, path: Path) -> dict[str, int]:
-    data = collect(con)
+def export_xlsx(con: duckdb.DuckDBPyConnection, path: Path,
+                triage_threshold: float = 0.5) -> dict[str, int]:
+    data = collect(con, triage_threshold)
     wb = Workbook()
     wb.remove(wb.active)
     layout = {
-        "Biomarkers": BIOMARKER_COLUMNS, "Papers": PAPER_COLUMNS, "Vocabulary": VOCAB_COLUMNS,
+        "Biomarkers": BIOMARKER_COLUMNS, "Papers": PAPER_COLUMNS,
+        "Not extracted": NOT_EXTRACTED_COLUMNS, "Vocabulary": VOCAB_COLUMNS,
         "Process hierarchy": HIERARCHY_COLUMNS, "Projects": ["project"],
     }
     sheets = {name: _write_sheet(wb, name, cols, data[name]) for name, cols in layout.items()}

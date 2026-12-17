@@ -46,7 +46,7 @@ from arxiv_walker.extract.jobs import (
     reset_steps,
     set_status,
 )
-from arxiv_walker.extract.ollama_backend import OllamaBackend
+from arxiv_walker.extract.ollama_backend import OllamaBackend, OllamaTimeoutError
 from arxiv_walker.extract.schema import (
     PROMPT_VERSION,
     PaperExtraction,
@@ -97,6 +97,18 @@ class FulltextTooLongError(ClaudeError):
     """The full text exceeds `max_fulltext_chars`; it is not cut, the paper is an error."""
 
 
+class FallbackWaitingError(Exception):
+    """The paper needs the fallback model, which may not run now; it waits for a later run."""
+
+
+# Ollama answers that need no Gemma retry: the same text gives the same answer again.
+# Papers too long for the context are left out: a larger --num-ctx may fit them.
+FALLBACK_AT_RETRY = ("answer cut%", "invalid output%", "no answer from Ollama%",
+                     "Ollama HTTP%", "Claude fallback failed%")
+# Timeouts in a row after which Ollama itself is taken to be stuck.
+MAX_TIMEOUTS = 3
+
+
 class PipelinePausedError(Exception):
     """Stop the run cleanly; everything done so far is saved."""
 
@@ -112,6 +124,7 @@ class RunResult:
     completed: int = 0
     triaged: int = 0
     errors: list[str] = field(default_factory=list)
+    waiting: list[str] = field(default_factory=list)
     paused: str = ""
     reset: str = ""
     duplicates_skipped: int = 0
@@ -139,10 +152,11 @@ class ExtractionPipeline:
         echo: Callable[[str], None] = print,
         vocabulary: tuple[Any, int] | None = None,
         backup: BackupTarget | None = None,
+        fallback: ClaudeCLI | None = None,
     ) -> None:
         """At every checkpoint (`extract.checkpoint_every` papers and the end of the run):
         `vocabulary`, model and batch size that map new names and processes, and `backup`;
-        None leaves either out."""
+        None leaves either out. `fallback` extracts the papers the Ollama model fails on."""
         self.con = con
         self.settings = settings
         self.cfg = settings.extract
@@ -161,6 +175,14 @@ class ExtractionPipeline:
         self._done_at_start = 0
         self.system_prompt = extraction_prompt(claude.list_first)
         self.schema = json_schema(claude.list_first)
+        self.fallback = fallback if isinstance(claude, OllamaBackend) else None
+        if self.fallback:
+            self.fallback_prompt = extraction_prompt(self.fallback.list_first)
+            self.fallback_schema = json_schema(self.fallback.list_first)
+        self._timeouts = 0
+        # Claude refused (limit reached, not logged in): no fallback until then.
+        self._blocked_until = 0.0
+        self._blocked = ""
         create_extract_schema(con)
 
     # ---------- selection ----------
@@ -276,14 +298,16 @@ class ExtractionPipeline:
         counts = dict(self.con.execute(
             "SELECT step, COUNT(*) FROM extract_jobs WHERE status = 'done' GROUP BY 1"
         ).fetchall())
-        errors = self.con.execute(
-            "SELECT COUNT(*) FROM extract_jobs WHERE step = 'claude' AND status = 'error'"
-        ).fetchone()[0]
+        errors, waiting = self.con.execute(
+            "SELECT COUNT(*) FILTER (WHERE status = 'error'), "
+            "COUNT(*) FILTER (WHERE status = 'waiting') FROM extract_jobs WHERE step = 'claude'"
+        ).fetchone()
         self.control.write_progress(
             running=True,
             selected=self._selected_count(),
             done_per_step=counts,
             errors_total=errors,
+            waiting_total=waiting,
             started_at=self._started,
             done_at_start=self._done_at_start,
             **extra,
@@ -380,7 +404,8 @@ class ExtractionPipeline:
             self._extract(paper)
         finally:
             # Also failed and paused calls count against the plan.
-            calls = self.claude.pop_calls()
+            calls = self.claude.pop_calls() + (self.fallback.pop_calls() if self.fallback
+                                               else [])
             if calls:
                 log_usage(self.con, paper["paper_id"], "claude", time.monotonic() - start,
                           calls)
@@ -419,16 +444,38 @@ class ExtractionPipeline:
             set_status(self.con, paper["paper_id"], "claude", "error", str(e))
             self.echo(f"  {e}")
             raise
-        try:
-            result = self.claude.ask(self.system_prompt, text, PaperExtraction, self.schema)
-        except UsageLimitError as e:
-            raise PipelinePausedError(f"Claude usage limit reached: {e}", e.reset) from e
-        except ClaudeUnavailableError as e:
-            raise PipelinePausedError(str(e), e.reset) from e
-        except ClaudeError as e:
-            set_status(self.con, paper["paper_id"], "claude", "error", str(e)[:500])
-            raise
-        version = f"{self.claude.version_tag} / prompt {PROMPT_VERSION} / {datetime.now():%Y-%m-%d}"
+        pid = paper["paper_id"]
+        reason = self._fallback_reason(pid) if self.fallback else None
+        if reason is None:
+            try:
+                result = self.claude.ask(self.system_prompt, text, PaperExtraction, self.schema)
+                backend = self.claude
+                self._timeouts = 0
+            except UsageLimitError as e:
+                raise PipelinePausedError(f"Claude usage limit reached: {e}", e.reset) from e
+            except ClaudeUnavailableError as e:
+                raise PipelinePausedError(str(e), e.reset) from e
+            except ClaudeError as e:
+                if isinstance(e, OllamaTimeoutError):
+                    self._timeouts += 1
+                    if self._timeouts >= MAX_TIMEOUTS:
+                        raise PipelinePausedError(
+                            f"{MAX_TIMEOUTS} papers in a row without an answer from Ollama; "
+                            "check `ollama ps` or restart Ollama") from e
+                if not self.fallback:
+                    set_status(self.con, pid, "claude", "error", str(e)[:500])
+                    raise
+                reason = f"{self.claude.version_tag}: {e}"[:500]
+                self.con.execute("UPDATE extract_papers SET fallback_reason = ? "
+                                 "WHERE paper_id = ?", [reason, pid])
+                self.echo(f"  {e}; to {self.fallback.version_tag}")
+        if reason is not None:
+            result = self._ask_fallback(pid, text, reason)
+            backend = self.fallback
+        else:
+            self.con.execute("UPDATE extract_papers SET fallback_reason = NULL "
+                             "WHERE paper_id = ?", [pid])
+        version = f"{backend.version_tag} / prompt {PROMPT_VERSION} / {datetime.now():%Y-%m-%d}"
         self._replace_findings(paper["paper_id"], result, version, text)
         self.con.execute(
             "UPDATE extract_papers SET analysis_basis = ?, covariates = ?, "
@@ -437,6 +484,65 @@ class ExtractionPipeline:
              paper["paper_id"]],
         )
         set_status(self.con, paper["paper_id"], "claude", "done")
+
+    def _fallback_reason(self, paper_id: str) -> str | None:
+        """How the Ollama model failed on the paper before; then it goes to the fallback."""
+        row = self.con.execute("SELECT fallback_reason FROM extract_papers WHERE paper_id = ?",
+                               [paper_id]).fetchone()
+        return row[0] if row and row[0] else None
+
+    def claude_over_limit(self) -> str:
+        """Why the fallback may not run now ('' if it may): a Claude refusal, or the last
+        reported utilization of a window that has not reset yet above its maximum."""
+        now = time.time()
+        if now < self._blocked_until:
+            return self._blocked
+        row = self.con.execute(
+            "SELECT five_hour_util, five_hour_resets, seven_day_util, seven_day_resets "
+            "FROM extract_usage WHERE five_hour_util IS NOT NULL OR seven_day_util IS NOT NULL "
+            "ORDER BY logged_at DESC LIMIT 1").fetchone()
+        if row is None:
+            return ""
+        for name, util, resets, limit in (
+                ("5-hour", row[0], row[1], self.cfg.claude_max_five_hour_util),
+                ("weekly", row[2], row[3], self.cfg.claude_max_seven_day_util)):
+            if util is None or (resets and resets <= now) or util * 100 < limit:
+                continue
+            until = f", resets {datetime.fromtimestamp(resets):%Y-%m-%d %H:%M}" if resets else ""
+            return f"Claude {name} usage at {util:.0%} (max {limit:.0f}%{until})"
+        return ""
+
+    def _ask_fallback(self, paper_id: str, text: str, reason: str) -> PaperExtraction:
+        assert self.fallback is not None
+        limit = self.cfg.fallback_max_chars
+        if len(text) > limit:
+            message = (f"too long for the fallback ({len(text):,} characters, more than "
+                       f"fallback_max_chars {limit:,}; maybe a whole issue: add the article's "
+                       f"PDF); after {reason}")[:500]
+            set_status(self.con, paper_id, "claude", "error", message)
+            self.echo(f"  {message[:120]}")
+            raise ClaudeError(message)
+        over = self.claude_over_limit()
+        if not over:
+            try:
+                return self.fallback.ask(self.fallback_prompt, text, PaperExtraction,
+                                         self.fallback_schema)
+            except UsageLimitError as e:
+                over = f"Claude usage limit reached{f' (resets {e.reset})' if e.reset else ''}"
+                epoch = self.fallback.last_reset_epoch
+                self._blocked_until = epoch if epoch and epoch > time.time() else (
+                    time.time() + 3600)
+                self._blocked = over
+            except ClaudeUnavailableError as e:
+                over = f"Claude not available: {e}"[:300]
+                self._blocked_until, self._blocked = time.time() + 3600, over
+            except ClaudeError as e:
+                set_status(self.con, paper_id, "claude", "error",
+                           f"Claude fallback failed: {e}; after {reason}"[:500])
+                raise
+        set_status(self.con, paper_id, "claude", "waiting", f"waiting: {over}"[:500])
+        self.echo(f"  waits for {self.fallback.version_tag}: {over}")
+        raise FallbackWaitingError(over)
 
     def _replace_findings(self, paper_id: str, result: PaperExtraction, version: str,
                           text: str) -> None:
@@ -532,14 +638,17 @@ class ExtractionPipeline:
                 self.echo(f"  Warning: backup failed ({e}); the next checkpoint tries again.")
             log_usage(self.con, None, "backup", time.monotonic() - start)
 
-    async def _process(self, paper: dict[str, Any]) -> bool:
-        """Run the missing steps of one paper; False if Claude failed for it."""
+    async def _process(self, paper: dict[str, Any]) -> bool | None:
+        """Run the missing steps of one paper; False if the extraction failed, None if the
+        paper waits for the fallback model."""
         done = done_steps(self.con, paper["paper_id"])
         if "access" not in done:
             self._step_access(paper)
         if "claude" not in done:
             try:
                 self._step_claude(paper)
+            except FallbackWaitingError:
+                return None
             except (ClaudeError, FulltextMissingError):
                 return False
         if "jev_fields" not in done:
@@ -577,6 +686,15 @@ class ExtractionPipeline:
             result.triaged = await self._triage_until(limit)
 
             if retry_errors:
+                if self.fallback:
+                    # Gemma would give the same answer again: straight to the fallback.
+                    self.con.execute(
+                        "UPDATE extract_papers e SET fallback_reason = COALESCE("
+                        "e.fallback_reason, j.message) FROM extract_jobs j "
+                        "WHERE j.paper_id = e.paper_id AND j.step = 'claude' "
+                        "AND j.status = 'error' AND ("
+                        + " OR ".join("j.message LIKE ?" for _ in FALLBACK_AT_RETRY) + ")",
+                        list(FALLBACK_AT_RETRY))
                 self.con.execute("DELETE FROM extract_jobs WHERE status = 'error'")
             todo = [
                 r[0] for r in self.con.execute(
@@ -586,7 +704,8 @@ class ExtractionPipeline:
                          AND j.status = 'done' AND j.step IN ('access', 'claude', 'jev_fields')) < 3
                     AND NOT EXISTS (SELECT 1 FROM extract_jobs j WHERE j.paper_id = e.paper_id
                          AND j.step = 'claude' AND j.status = 'error')
-                    ORDER BY e.sample_rank
+                    ORDER BY EXISTS (SELECT 1 FROM extract_jobs j WHERE j.paper_id = e.paper_id
+                         AND j.step = 'claude' AND j.status = 'waiting') DESC, e.sample_rank
                     """
                 ).fetchall()
             ]
@@ -598,11 +717,14 @@ class ExtractionPipeline:
             for i, paper in enumerate(self._papers(todo), 1):
                 self._check_stop()
                 self.echo(f"[{i}/{len(todo)}] {paper['paper_id']}  {paper['title'][:80]}")
-                if await self._process(paper):
+                outcome = await self._process(paper)
+                if outcome:
                     result.completed += 1
                     every = self.cfg.checkpoint_every
                     if every and result.completed % every == 0:
                         self._checkpoint()
+                elif outcome is None:
+                    result.waiting.append(paper["paper_id"])
                 else:
                     result.errors.append(paper["paper_id"])
                 self._progress(stage="extract", current=paper["paper_id"],

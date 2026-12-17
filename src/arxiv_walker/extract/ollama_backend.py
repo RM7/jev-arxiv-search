@@ -36,6 +36,10 @@ class ContextTooSmallError(ClaudeError):
     """The text would not fit into the context; Ollama would cut it silently."""
 
 
+class OllamaTimeoutError(ClaudeError):
+    """No answer within the timeout; Ollama is stuck on this paper (or altogether)."""
+
+
 class OllamaBackend:
     # Listing the biomarkers first keeps the local model from stopping after one entry.
     list_first = True
@@ -61,7 +65,10 @@ class OllamaBackend:
         self.temperature = temperature
         self.seed = seed
         self.think = think
-        self._client = httpx.Client(transport=_transport, timeout=httpx.Timeout(timeout_sec))
+        self.timeout_sec = timeout_sec
+        # A short connect timeout: an Ollama that is down pauses the run at once.
+        self._client = httpx.Client(transport=_transport,
+                                    timeout=httpx.Timeout(timeout_sec, connect=30.0))
         self.calls: list[dict[str, Any]] = []
 
     @property
@@ -94,6 +101,9 @@ class OllamaBackend:
         start = time.monotonic()
         try:
             response = self._client.post(f"{self.url}/api/chat", json=body)
+        except httpx.ReadTimeout as e:
+            raise OllamaTimeoutError(
+                f"no answer from Ollama within {self.timeout_sec:.0f} s") from e
         except httpx.TransportError as e:
             raise ClaudeUnavailableError(f"Ollama not reachable at {self.url}: {e}") from e
         if response.status_code != 200:
