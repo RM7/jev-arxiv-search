@@ -138,6 +138,32 @@ async def test_openrouter_timeout() -> None:
         await engine.decide("state", {"q1": {"type": "noul"}})
 
 
+@pytest.mark.asyncio
+async def test_openrouter_network_error_is_retried_then_a_decision_error() -> None:
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise httpx.ConnectError("[Errno -3] Temporary failure in name resolution")
+        return httpx.Response(200, json={"answers": {"q1": {"type": "noul", "noul": 0.9}}})
+
+    engine = OpenRouterJevEngine(api_key="test-key", connect_wait_sec=0,
+                                 _transport=httpx.MockTransport(handler))
+    assert await engine.decide("state", {"q1": {"type": "noul"}}) == {
+        "q1": {"type": "noul", "noul": 0.9}}
+    assert calls == 2
+
+    async def down(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("[Errno -3] Temporary failure in name resolution")
+
+    engine = OpenRouterJevEngine(api_key="test-key", connect_wait_sec=0,
+                                 _transport=httpx.MockTransport(down))
+    with pytest.raises(DecisionError, match="not reachable"):
+        await engine.decide("state", {"q1": {"type": "noul"}})
+
+
 def test_make_engine_mock() -> None:
     class FakeConfig:
         backend = "mock"

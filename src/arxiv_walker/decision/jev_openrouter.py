@@ -16,6 +16,7 @@ class OpenRouterJevEngine:
         base_url: str = "https://openrouter.ai/api/alpha",
         timeout_sec: float = 60.0,
         max_retries: int = 3,
+        connect_wait_sec: float = 10.0,
         _transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self._api_key = api_key
@@ -23,6 +24,7 @@ class OpenRouterJevEngine:
         self._base_url = base_url
         self._timeout_sec = timeout_sec
         self._max_retries = max_retries
+        self._connect_wait_sec = connect_wait_sec
         self._transport = _transport
 
     async def decide(self, state: Any, questions: dict[str, dict]) -> dict[str, Any]:
@@ -45,6 +47,13 @@ class OpenRouterJevEngine:
                     response = await client.post(url, json=body, headers=headers)
             except httpx.TimeoutException as e:
                 raise DecisionTimeoutError(str(e)) from e
+            except httpx.TransportError as e:
+                # E.g. a short DNS or network outage: wait and try again, then give up
+                # as a DecisionError, which pauses the run instead of crashing it.
+                if attempt < self._max_retries:
+                    await asyncio.sleep(self._connect_wait_sec * 2 ** attempt)
+                    continue
+                raise DecisionError(f"OpenRouter not reachable: {e}") from e
 
             if response.status_code == 200:
                 data = response.json()
