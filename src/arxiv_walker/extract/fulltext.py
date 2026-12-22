@@ -19,10 +19,16 @@ DOI_RE = re.compile(r"\b(10\.\d{4,9}/[^\s\"<>]+)", re.I)
 REFERENCES_RE = re.compile(r"\n\s*(references|bibliography|literature cited)\s*\n", re.I)
 
 
+def valid_unicode(text: str) -> str:
+    """Join UTF-16 surrogate pairs (as some PDFs yield them) into one character and replace
+    lone surrogates by U+FFFD; such text cannot be encoded as UTF-8 for a request."""
+    return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
+
 def compose_text(title: str, abstract: str | None, body: str = "", label: str = "") -> str:
     """The text an extraction model gets: title, abstract and (if any) the full text."""
     header = f"# Title\n{title}\n\n# Abstract\n{abstract or '(none)'}"
-    return f"{header}\n\n# {label}\n{body}" if body else header
+    return valid_unicode(f"{header}\n\n# {label}\n{body}" if body else header)
 
 
 WORD_RE = re.compile(r"\w+")

@@ -885,6 +885,13 @@ def test_ollama_num_gpu_is_sent_only_when_set() -> None:
     assert seen[0]["options"]["num_gpu"] == 99
 
 
+def test_model_text_has_no_surrogates() -> None:
+    # pypdf can yield a math letter as a UTF-16 surrogate pair, or half of one.
+    text = fulltext.compose_text("T", "A", "alpha \ud835\udefc, broken \ud835 end", "Full text")
+    assert "alpha \U0001d6fc, broken \ufffd end" in text
+    text.encode("utf-8")  # raised UnicodeEncodeError in the request before
+
+
 def test_quotes_and_matching() -> None:
     assert quote_in_text("Frontal  alpha asymmetry was REDUCED in depression.", COMPARE_TEXT)
     assert quote_in_text("Frontal alpha asymmetry ... Theta power was unchanged", COMPARE_TEXT)
