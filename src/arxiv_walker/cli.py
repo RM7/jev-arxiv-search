@@ -922,6 +922,9 @@ def extract_run(
     claude_max_week: float | None = typer.Option(
         None, "--claude-max-week", help="Fallback only below this weekly usage in percent "
         "(default: extract.claude_max_seven_day_util)"),
+    claude_local_ctx: int | None = typer.Option(
+        None, "--claude-local-ctx", help="Papers needing more context than this go to Claude "
+        "before those Gemma could do with it (default: extract.fallback_local_ctx)"),
     retry_errors: bool = typer.Option(False, "--retry-errors", help="Retry failed papers"),
     wait_for_reset: bool = typer.Option(
         False, "--wait-for-reset", help="When the Claude quota is used up, wait and continue"
@@ -941,6 +944,8 @@ def extract_run(
         cfg.claude_max_five_hour_util = claude_max_5h
     if claude_max_week is not None:
         cfg.claude_max_seven_day_util = claude_max_week
+    if claude_local_ctx is not None:
+        cfg.fallback_local_ctx = claude_local_ctx
     fallback_kind = fallback or cfg.fallback_model
     if fallback_kind not in ("claude", "none"):
         typer.echo(f"Error: unknown fallback '{fallback_kind}' (use claude or none)", err=True)
@@ -950,7 +955,9 @@ def extract_run(
         fallback_model = _make_extractor(settings, control, "claude", None)
         typer.echo(f"Fallback: {fallback_model.version_tag} below "
                    f"{cfg.claude_max_five_hour_util:.0f} % (5 hours) and "
-                   f"{cfg.claude_max_seven_day_util:.0f} % (week) of the Claude plan.")
+                   f"{cfg.claude_max_seven_day_util:.0f} % (week) of the Claude plan; "
+                   f"queue: failures, above {cfg.fallback_local_ctx:,} tokens, above "
+                   f"--num-ctx.")
     email = os.environ.get("UNPAYWALL_EMAIL") or os.environ.get("NCBI_EMAIL") or ""
     if not email:
         typer.echo("Note: UNPAYWALL_EMAIL is not set, the open-access check uses Europe PMC "
@@ -981,6 +988,7 @@ def extract_run(
             pipeline = ExtractionPipeline(
                 con, settings, engine, claude, access, control, data, echo=typer.echo,
                 vocabulary=vocabulary, backup=backup, fallback=fallback_model,
+                wait_for_fallback=fallback_model is not None,
             )
             result = run_pipeline(pipeline, limit, seed, retry_errors)
         finally:
@@ -996,7 +1004,7 @@ def extract_run(
             typer.echo(f"Failed: {', '.join(result.errors)} (retry with --retry-errors)")
         if result.waiting:
             typer.echo(f"Waiting for Claude: {len(result.waiting)} papers; the next "
-                       "`extract run --fallback claude` takes them first.")
+                       "`extract run --fallback claude` takes them.")
         if not result.paused:
             typer.echo("Done. Export with `arxiv-walker extract export --xlsx <file>`.")
             return
@@ -1414,12 +1422,17 @@ def progress(
         steps = run.get("done_per_step") or {}
         done, errors = steps.get("claude", 0), run.get("errors_total", 0)
         waiting = run.get("waiting_total", 0)
+        queue = run.get("claude_queue") or {}
         lines += progress_lines(
             "Extraction", run, done + errors, run.get("selected", 0),
             run.get("done_at_start", done),
             extra="starts after the triage; total = relevant papers so far" if triage else (
                 f"{errors:,} not analyzed or failed"
                 + (f", {waiting:,} waiting for Claude" if waiting else "")
+                + (" (" + ", ".join(f"{v:,} {k}" for k, v in queue.items()) + ")"
+                   if queue else "")
+                + (f"; waiting: {run['waiting_reason']}"
+                   if run.get("stage") == "waiting for Claude" else "")
                 + (f"; at {run['position']}" if run.get("position") else "")))
     else:
         lines += progress_lines("Extraction", None, 0, 0, 0)

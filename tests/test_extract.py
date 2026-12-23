@@ -33,6 +33,7 @@ from arxiv_walker.extract.jobs import (
     RunControl,
     create_extract_schema,
     duplicate_groups,
+    reset_steps,
     usage_summary,
 )
 from arxiv_walker.extract.ollama_backend import ContextTooSmallError, OllamaBackend
@@ -1299,6 +1300,70 @@ def test_retry_sends_cut_answers_straight_to_claude(env: dict[str, Any]) -> None
     calls.clear()
     result = run_pipeline(_fallback_pipeline(env, gemma), limit=10, seed=1, retry_errors=True)
     assert result.completed == 1 and calls == [] and _calls(env["fake"]) == 1
+
+
+def _claude_order(con) -> list[str]:
+    return [r[0] for r in con.execute(
+        "SELECT e.paper_id FROM extract_papers e JOIN extract_jobs j USING (paper_id) "
+        "WHERE j.step = 'claude' AND j.status = 'done' "
+        "AND e.extraction_version LIKE 'claude%' ORDER BY j.updated_at").fetchall()]
+
+
+def test_claude_queue_by_priority_over_all_papers(env: dict[str, Any]) -> None:
+    con = env["con"]
+    calls: list[str] = []
+    gemma = _gemma({"schizophrenia": "cut"}, calls)
+    run_pipeline(_fallback_pipeline(env, gemma, fallback=False), limit=10, seed=1)
+    # Papers 1 and 5 not extracted yet, with stored full-text lengths: pmid:5 does not fit
+    # even the local context (priority 2), pmid:1 only not the current one (priority 3).
+    for pid in ("pmid:1", "pmid:5"):
+        reset_steps(con, pid, ("claude", "jev_fields"))
+    con.execute("UPDATE extract_papers SET text_chars = NULL")
+    con.execute("INSERT INTO paper_fulltext (paper_id, source, status, text_chars) VALUES "
+                "('pmid:1', 'pmc_xml', 'ok', 40000), ('pmid:5', 'pmc_xml', 'ok', 100000)")
+    gemma.num_ctx = 20000
+    settings = Settings()
+    settings.extract.fallback_local_ctx = 30000
+    calls.clear()
+    result = run_pipeline(_fallback_pipeline(env, gemma, settings), limit=10, seed=1,
+                          retry_errors=True)
+    assert result.completed == 3 and calls == []  # none of them is given to Gemma
+    assert _claude_order(con) == ["pmid:2", "pmid:5", "pmid:1"]
+
+
+def test_queue_waits_for_the_reset_and_goes_on_in_the_same_run(env: dict[str, Any]) -> None:
+    con = env["con"]
+    create_extract_schema(con)
+    future = int(datetime(2030, 1, 1).timestamp())
+    con.execute("INSERT INTO extract_usage (logged_at, step, five_hour_util, five_hour_resets, "
+                "seven_day_util, seven_day_resets) VALUES (now(), 'vocabulary', 0.8, ?, 0.1, ?)",
+                [future, future])
+    calls: list[str] = []
+    pipeline = _fallback_pipeline(env, _gemma({"schizophrenia": "cut"}, calls))
+    pipeline.wait_for_fallback = True
+    waits: list[float] = []
+
+    def sleep(sec: float) -> None:  # the 5-hour window resets meanwhile
+        waits.append(sec)
+        con.execute("UPDATE extract_usage SET five_hour_resets = 1")
+
+    pipeline._sleep = sleep
+    result = run_pipeline(pipeline, limit=10, seed=1)
+    # Gemma went on while Claude was above the limit; then Claude took the queue.
+    assert result.completed == 3 and not result.waiting and len(waits) == 1
+    assert _versions(con)["pmid:2"] == "claude-sonnet" and _calls(env["fake"]) == 1
+
+
+def test_retry_gives_papers_back_to_gemma_when_the_context_fits_now(
+        env: dict[str, Any]) -> None:
+    calls: list[str] = []
+    gemma = _gemma({}, calls)
+    gemma.num_ctx = 9000
+    result = run_pipeline(_fallback_pipeline(env, gemma, fallback=False), limit=10, seed=1)
+    assert len(result.errors) == 3
+    gemma.num_ctx = 49152
+    result = run_pipeline(_fallback_pipeline(env, gemma), limit=10, seed=1, retry_errors=True)
+    assert result.completed == 3 and len(calls) == 3 and _calls(env["fake"]) == 0
 
 
 def test_ollama_stuck_on_every_paper_pauses_the_run(env: dict[str, Any]) -> None:

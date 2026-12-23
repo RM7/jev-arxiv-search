@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -46,7 +47,12 @@ from arxiv_walker.extract.jobs import (
     reset_steps,
     set_status,
 )
-from arxiv_walker.extract.ollama_backend import OllamaBackend, OllamaTimeoutError
+from arxiv_walker.extract.ollama_backend import (
+    CHARS_PER_TOKEN,
+    OllamaBackend,
+    OllamaTimeoutError,
+    system_text,
+)
 from arxiv_walker.extract.schema import (
     PROMPT_VERSION,
     PaperExtraction,
@@ -98,13 +104,23 @@ class FulltextTooLongError(ClaudeError):
 
 
 class FallbackWaitingError(Exception):
-    """The paper needs the fallback model, which may not run now; it waits for a later run."""
+    """The paper needs the fallback model, which may not run now; it waits in its queue."""
 
 
 # Ollama answers that need no Gemma retry: the same text gives the same answer again.
-# Papers too long for the context are left out: a larger --num-ctx may fit them.
+# Papers too long for the context go to the fallback only if they need more than the
+# current --num-ctx (see CTX_RE).
 FALLBACK_AT_RETRY = ("answer cut%", "invalid output%", "no answer from Ollama%",
-                     "Ollama HTTP%", "Claude fallback failed%")
+                     "Ollama HTTP%", "Claude fallback failed%", "needs num_ctx%")
+# The context a paper needs, from Ollama's count (`ContextTooSmallError`).
+CTX_RE = re.compile(r"needs num_ctx >= ([\d,]+)")
+CTX_SQL = (r"TRY_CAST(replace(regexp_extract(COALESCE(e.fallback_reason, ''), "
+           r"'needs num_ctx >= ([0-9,]+)', 1), ',', '') AS BIGINT)")
+# Order of the fallback queue: failures other than the context first, then papers that
+# not even `fallback_local_ctx` fits, last those Gemma could do with that context.
+QUEUE_PRIORITIES = {1: "failed", 2: "above local ctx", 3: "above num_ctx"}
+# Seconds between checks while only papers for Claude are left and Claude may not run.
+WAIT_STEP_SEC = 60.0
 # Timeouts in a row after which Ollama itself is taken to be stuck.
 MAX_TIMEOUTS = 3
 
@@ -153,10 +169,13 @@ class ExtractionPipeline:
         vocabulary: tuple[Any, int] | None = None,
         backup: BackupTarget | None = None,
         fallback: ClaudeCLI | None = None,
+        wait_for_fallback: bool = False,
     ) -> None:
         """At every checkpoint (`extract.checkpoint_every` papers and the end of the run):
         `vocabulary`, model and batch size that map new names and processes, and `backup`;
-        None leaves either out. `fallback` extracts the papers the Ollama model fails on."""
+        None leaves either out. `fallback` extracts the papers the Ollama model fails on or
+        that do not fit its context, from a queue by priority whenever Claude may run;
+        `wait_for_fallback` waits for Claude when only such papers are left."""
         self.con = con
         self.settings = settings
         self.cfg = settings.extract
@@ -183,6 +202,8 @@ class ExtractionPipeline:
         # Claude refused (limit reached, not logged in): no fallback until then.
         self._blocked_until = 0.0
         self._blocked = ""
+        self.wait_for_fallback = wait_for_fallback
+        self._sleep = time.sleep
         create_extract_schema(con)
 
     # ---------- selection ----------
@@ -302,12 +323,14 @@ class ExtractionPipeline:
             "SELECT COUNT(*) FILTER (WHERE status = 'error'), "
             "COUNT(*) FILTER (WHERE status = 'waiting') FROM extract_jobs WHERE step = 'claude'"
         ).fetchone()
+        queue = self._queue_counts() if self.fallback else {}
         self.control.write_progress(
             running=True,
             selected=self._selected_count(),
             done_per_step=counts,
             errors_total=errors,
-            waiting_total=waiting,
+            waiting_total=sum(queue.values()) if self.fallback else waiting,
+            claude_queue={QUEUE_PRIORITIES[k]: v for k, v in sorted(queue.items())},
             started_at=self._started,
             done_at_start=self._done_at_start,
             **extra,
@@ -398,10 +421,10 @@ class ExtractionPipeline:
         set_status(self.con, paper["paper_id"], "access", "done")
         log_usage(self.con, paper["paper_id"], "access", time.monotonic() - start)
 
-    def _step_claude(self, paper: dict[str, Any]) -> None:
+    def _step_claude(self, paper: dict[str, Any], via_fallback: bool = False) -> None:
         start = time.monotonic()
         try:
-            self._extract(paper)
+            self._extract(paper, via_fallback)
         finally:
             # Also failed and paused calls count against the plan.
             calls = self.claude.pop_calls() + (self.fallback.pop_calls() if self.fallback
@@ -410,7 +433,8 @@ class ExtractionPipeline:
                 log_usage(self.con, paper["paper_id"], "claude", time.monotonic() - start,
                           calls)
 
-    def _extract(self, paper: dict[str, Any]) -> None:
+    def _extract(self, paper: dict[str, Any], via_fallback: bool = False) -> None:
+        """Gemma, or the fallback for a paper from its queue (`via_fallback`)."""
         row = self.con.execute(
             "SELECT fulltext_access, oa_pdf_url FROM extract_papers WHERE paper_id = ?",
             [paper["paper_id"]],
@@ -446,7 +470,17 @@ class ExtractionPipeline:
             raise
         pid = paper["paper_id"]
         reason = self._fallback_reason(pid) if self.fallback else None
-        if reason is None:
+        if via_fallback and reason is None:
+            # Never sent to Gemma: the text alone does not fit its context.
+            assert isinstance(self.claude, OllamaBackend)
+            reason = (f"{self.claude.version_tag}: needs num_ctx >= "
+                      f"{self._estimated_ctx(len(text)):,} (estimated from the text), has "
+                      f"{self.claude.num_ctx:,}")
+            self.con.execute("UPDATE extract_papers SET fallback_reason = ? "
+                             "WHERE paper_id = ?", [reason, pid])
+        elif not via_fallback and reason is not None:
+            via_fallback = True
+        if not via_fallback:
             try:
                 result = self.claude.ask(self.system_prompt, text, PaperExtraction, self.schema)
                 backend = self.claude
@@ -468,8 +502,13 @@ class ExtractionPipeline:
                 reason = f"{self.claude.version_tag}: {e}"[:500]
                 self.con.execute("UPDATE extract_papers SET fallback_reason = ? "
                                  "WHERE paper_id = ?", [reason, pid])
-                self.echo(f"  {e}; to {self.fallback.version_tag}")
-        if reason is not None:
+                # Into the queue: Claude takes it by priority, maybe right away.
+                set_status(self.con, pid, "claude", "waiting",
+                           f"queued for {self.fallback.version_tag}")
+                self.echo(f"  {e}; queued for {self.fallback.version_tag}")
+                raise FallbackWaitingError(reason) from e
+        if via_fallback:
+            assert reason is not None
             result = self._ask_fallback(pid, text, reason)
             backend = self.fallback
         else:
@@ -486,10 +525,64 @@ class ExtractionPipeline:
         set_status(self.con, paper["paper_id"], "claude", "done")
 
     def _fallback_reason(self, paper_id: str) -> str | None:
-        """How the Ollama model failed on the paper before; then it goes to the fallback."""
+        """How the Ollama model failed on the paper before; then it goes to the fallback.
+        Not a context that the current --num-ctx fits: then Gemma tries again."""
         row = self.con.execute("SELECT fallback_reason FROM extract_papers WHERE paper_id = ?",
                                [paper_id]).fetchone()
-        return row[0] if row and row[0] else None
+        if not row or not row[0]:
+            return None
+        needed = CTX_RE.search(row[0])
+        if needed and int(needed.group(1).replace(",", "")) <= self._num_ctx():
+            return None
+        return row[0]
+
+    def _num_ctx(self) -> int:
+        return self.claude.num_ctx if isinstance(self.claude, OllamaBackend) else 0
+
+    def _estimated_ctx(self, text_chars: int) -> int:
+        """Context Gemma needs for a text, as its own check before sending it."""
+        assert isinstance(self.claude, OllamaBackend)
+        system = len(system_text(self.system_prompt, self.schema))
+        return int((system + text_chars) / CHARS_PER_TOKEN + self.claude.num_predict)
+
+    def _queue_sql(self) -> tuple[str, list[Any]]:
+        """Papers for the fallback with their priority: those Gemma failed on (not by a
+        context the current --num-ctx fits) and those whose text does not fit it."""
+        assert isinstance(self.claude, OllamaBackend)
+        # Stored lengths: of the text sent before, else of the fetched full text.
+        estimated = (f"(({len(system_text(self.system_prompt, self.schema))} "
+                     f"+ COALESCE(e.text_chars, f.text_chars, 0)) / {CHARS_PER_TOKEN} "
+                     f"+ {self.claude.num_predict})")
+        sql = f"""
+            WITH q AS (
+                SELECT e.paper_id, e.sample_rank, e.fallback_reason IS NOT NULL AS failed,
+                       {CTX_SQL} AS reason_ctx, {estimated} AS estimated_ctx
+                FROM extract_papers e LEFT JOIN paper_fulltext f ON f.paper_id = e.paper_id
+                WHERE e.selected AND NOT EXISTS (
+                    SELECT 1 FROM extract_jobs j WHERE j.paper_id = e.paper_id
+                    AND j.step = 'claude' AND j.status IN ('done', 'error'))
+            )
+            SELECT paper_id, CASE WHEN failed AND reason_ctx IS NULL THEN 1
+                                  WHEN COALESCE(reason_ctx, estimated_ctx) > ? THEN 2
+                                  ELSE 3 END AS priority
+            FROM q
+            WHERE (failed AND (reason_ctx IS NULL OR reason_ctx > ?))
+               OR (NOT failed AND estimated_ctx > ?)
+        """
+        num_ctx = self.claude.num_ctx
+        return sql, [self.cfg.fallback_local_ctx, num_ctx, num_ctx]
+
+    def _queue(self, limit: int | None = None) -> list[tuple[str, int]]:
+        sql, params = self._queue_sql()
+        return [(r[0], r[1]) for r in self.con.execute(
+            f"SELECT paper_id, priority FROM ({sql}) JOIN extract_papers USING (paper_id) "
+            f"ORDER BY priority, sample_rank {f'LIMIT {int(limit)}' if limit else ''}",
+            params).fetchall()]
+
+    def _queue_counts(self) -> dict[int, int]:
+        sql, params = self._queue_sql()
+        return dict(self.con.execute(
+            f"SELECT priority, COUNT(*) FROM ({sql}) GROUP BY 1", params).fetchall())
 
     def claude_over_limit(self) -> str:
         """Why the fallback may not run now ('' if it may): a Claude refusal, or the last
@@ -638,7 +731,7 @@ class ExtractionPipeline:
                 self.echo(f"  Warning: backup failed ({e}); the next checkpoint tries again.")
             log_usage(self.con, None, "backup", time.monotonic() - start)
 
-    async def _process(self, paper: dict[str, Any]) -> bool | None:
+    async def _process(self, paper: dict[str, Any], via_fallback: bool = False) -> bool | None:
         """Run the missing steps of one paper; False if the extraction failed, None if the
         paper waits for the fallback model."""
         done = done_steps(self.con, paper["paper_id"])
@@ -646,7 +739,7 @@ class ExtractionPipeline:
             self._step_access(paper)
         if "claude" not in done:
             try:
-                self._step_claude(paper)
+                self._step_claude(paper, via_fallback)
             except FallbackWaitingError:
                 return None
             except (ClaudeError, FulltextMissingError):
@@ -687,7 +780,8 @@ class ExtractionPipeline:
 
             if retry_errors:
                 if self.fallback:
-                    # Gemma would give the same answer again: straight to the fallback.
+                    # Gemma would give the same answer again: straight to the fallback
+                    # (papers too long for the context only if --num-ctx is still too small).
                     self.con.execute(
                         "UPDATE extract_papers e SET fallback_reason = COALESCE("
                         "e.fallback_reason, j.message) FROM extract_jobs j "
@@ -709,26 +803,57 @@ class ExtractionPipeline:
                     """
                 ).fetchall()
             ]
+            if self.fallback:
+                # Gemma gets the rest; the queue is asked again before every paper.
+                queued = {pid for pid, _ in self._queue()}
+                todo = [pid for pid in todo if pid not in queued]
+                counts = self._queue_counts()
+                self.echo(f"For {self.fallback.version_tag}: " + ", ".join(
+                    f"{counts.get(k, 0):,} {name}" for k, name in QUEUE_PRIORITIES.items())
+                    + f"; for {self.claude.version_tag}: {len(todo):,}")
             result.selected = self._selected_count()
             self._started = datetime.now().isoformat(timespec="seconds")
             self._done_at_start = self.con.execute(
                 "SELECT COUNT(*) FROM extract_jobs WHERE step = 'claude' AND status = 'done'"
             ).fetchone()[0]
-            for i, paper in enumerate(self._papers(todo), 1):
+            gemma = self._papers(todo)
+            i = 0
+            while True:
                 self._check_stop()
-                self.echo(f"[{i}/{len(todo)}] {paper['paper_id']}  {paper['title'][:80]}")
-                outcome = await self._process(paper)
+                paper, via_fallback, label = None, False, ""
+                if self.fallback and not self.claude_over_limit():
+                    nxt = self._queue(1)
+                    if nxt:
+                        (paper,), via_fallback = self._papers([nxt[0][0]]), True
+                        label = f" ({self.fallback.version_tag}: {QUEUE_PRIORITIES[nxt[0][1]]})"
+                if paper is None and gemma:
+                    paper = gemma.pop(0)
+                if paper is None:
+                    over = self.claude_over_limit() if self.fallback else ""
+                    if over and self.wait_for_fallback and self._queue(1):
+                        self._progress(stage="waiting for Claude", current="", position="",
+                                       waiting_reason=over)
+                        self._sleep(WAIT_STEP_SEC)
+                        continue
+                    break
+                i += 1
+                self.echo(f"[{i}] {paper['paper_id']}{label}  {paper['title'][:80]}")
+                outcome = await self._process(paper, via_fallback)
                 if outcome:
                     result.completed += 1
                     every = self.cfg.checkpoint_every
                     if every and result.completed % every == 0:
                         self._checkpoint()
-                elif outcome is None:
-                    result.waiting.append(paper["paper_id"])
-                else:
+                elif outcome is False:
                     result.errors.append(paper["paper_id"])
                 self._progress(stage="extract", current=paper["paper_id"],
-                               position=f"{i}/{len(todo)}")
+                               position=f"{i}/{i + len(gemma)}")
+            if self.fallback:
+                result.waiting = [pid for pid, _ in self._queue()]
+            else:
+                result.waiting = [r[0] for r in self.con.execute(
+                    "SELECT paper_id FROM extract_jobs WHERE step = 'claude' "
+                    "AND status = 'waiting'").fetchall()]
         except PipelinePausedError as e:
             result.paused, result.reset = e.reason, e.reset
         finally:

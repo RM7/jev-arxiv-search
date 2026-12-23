@@ -72,6 +72,10 @@ class ExtractConfig(BaseModel):
     # Longest text the fallback gets: a longer one is mostly a whole journal issue or
     # abstract book, not one article. It stays an error; add the article's PDF instead.
     fallback_max_chars: int = 200_000
+    # Claude takes its queue in this order: other failures first, then papers needing more
+    # than this context, last those between --num-ctx and it (Gemma could do them locally
+    # with this context later).
+    fallback_local_ctx: int = 49152
     # Temperature 0 and a fixed seed: the same text gives the same extraction.
     ollama_temperature: float = 0.0
     ollama_seed: int = 42
